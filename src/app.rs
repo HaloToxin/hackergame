@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
+use crate::game::Game;
 use crate::layout::{FocusDir, Layout, PaneContent, SplitDirection};
 use crate::logpane::LogState;
 use crate::shell::ShellState;
@@ -22,6 +23,9 @@ pub struct App {
     pub layout: Layout,
     pub shells: HashMap<u32, ShellState>,
     pub logs: HashMap<u32, LogState>,
+    /// Dive session: routing keys, the open subnet, and where the player
+    /// is (homelab until they `dive`). Slice 01.2.
+    pub game: Game,
     pub prefix_pending: bool,
     pub should_quit: bool,
     pub status: String,
@@ -36,6 +40,7 @@ impl App {
             layout,
             shells: HashMap::new(),
             logs: HashMap::new(),
+            game: Game::new(),
             prefix_pending: false,
             should_quit: false,
             status: String::new(),
@@ -70,6 +75,80 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// Keep every shell's prompt in sync with the player's location.
+    fn sync_prompt(&mut self) {
+        let prompt = self.game.prompt();
+        for shell in self.shells.values_mut() {
+            shell.prompt = prompt.clone();
+        }
+    }
+
+    /// Run a command submitted in a shell pane. Dive commands go to the
+    /// game state (and their outcome is announced to the log panes);
+    /// everything else is a local shell built-in.
+    fn run_command(&mut self, shell_id: u32, cmd: &str) {
+        let mut parts = cmd.split_whitespace();
+        let Some(head) = parts.next() else {
+            return;
+        };
+        let args: Vec<&str> = parts.collect();
+        let (lines, log_line) = match head {
+            "dive" => {
+                let out = self.game.dive(args.first().copied());
+                let log = if self.game.subnet.is_some() {
+                    Some(format!("[dive] in subnet {}", self.game.subnet.as_ref().unwrap().name))
+                } else {
+                    None
+                };
+                (out, log)
+            }
+            "scan" => {
+                let out = self.game.scan();
+                let log = out
+                    .first()
+                    .filter(|l| l.contains("new server"))
+                    .map(|l| format!("[scan] {l}"));
+                (out, log)
+            }
+            "cd" => {
+                let out = match args.first() {
+                    Some(name) => self.game.move_to(name),
+                    None => vec!["usage: cd <server>".to_string()],
+                };
+                let log = out
+                    .first()
+                    .filter(|l| l.starts_with("now at "))
+                    .map(|l| format!("[net] {l}"));
+                (out, log)
+            }
+            "home" => {
+                let out = self.game.home();
+                let log = out
+                    .first()
+                    .filter(|l| l.contains("jacked out"))
+                    .map(|_| "[net] jacked out to the homelab".to_string());
+                (out, log)
+            }
+            "keys" => (self.game.keys_list(), None),
+            "where" => (self.game.where_am_i(), None),
+            _ => {
+                if let Some(shell) = self.shells.get_mut(&shell_id) {
+                    shell.execute_local(cmd);
+                }
+                return;
+            }
+        };
+        if let Some(shell) = self.shells.get_mut(&shell_id) {
+            for line in lines {
+                shell.lines.push(line);
+            }
+        }
+        if let Some(log) = log_line {
+            self.announce(&log);
+        }
+        self.sync_prompt();
     }
 
     fn focused_height(&self) -> usize {
@@ -192,18 +271,29 @@ impl App {
         let focused = self.layout.focused;
         match self.layout.focused_content() {
             Some(PaneContent::Shell) => {
-                let Some(shell) = self.shells.get_mut(&focused) else {
-                    return;
-                };
                 match key.code {
                     KeyCode::Char(c)
                         if !key.modifiers.contains(KeyModifiers::CONTROL)
                             && !key.modifiers.contains(KeyModifiers::ALT) =>
                     {
-                        shell.push_char(c);
+                        if let Some(shell) = self.shells.get_mut(&focused) {
+                            shell.push_char(c);
+                        }
                     }
-                    KeyCode::Backspace => shell.backspace(),
-                    KeyCode::Enter => shell.submit(),
+                    KeyCode::Backspace => {
+                        if let Some(shell) = self.shells.get_mut(&focused) {
+                            shell.backspace();
+                        }
+                    }
+                    KeyCode::Enter => {
+                        let cmd = self
+                            .shells
+                            .get_mut(&focused)
+                            .and_then(|shell| shell.submit());
+                        if let Some(cmd) = cmd {
+                            self.run_command(focused, &cmd);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -272,7 +362,10 @@ mod tests {
         app.handle_key(key(KeyCode::Char('t'))); // shell -> log
         assert_eq!(app.layout.focused_content(), Some(PaneContent::Log));
         prefix(&mut app);
-        app.handle_key(key(KeyCode::Char('t'))); // log -> sandbox
+        app.handle_key(key(KeyCode::Char('t'))); // log -> map
+        assert_eq!(app.layout.focused_content(), Some(PaneContent::Map));
+        prefix(&mut app);
+        app.handle_key(key(KeyCode::Char('t'))); // map -> sandbox
         prefix(&mut app);
         app.handle_key(key(KeyCode::Char('t'))); // sandbox -> editor
         prefix(&mut app);
@@ -339,6 +432,85 @@ mod tests {
         prefix(&mut app);
         app.handle_key(key(KeyCode::Char('l')));
         assert_eq!(app.layout.focused, 2);
+    }
+
+    fn type_command(app: &mut App, cmd: &str) {
+        for c in cmd.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn typing_dive_opens_the_subnet_and_changes_the_prompt() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "dive");
+        assert!(app.game.subnet.is_some());
+        assert_eq!(app.game.location_name(), "edge-gw");
+        assert_eq!(app.shells[&1].prompt, "hacker@edge-gw:~$ ");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("accepted")));
+    }
+
+    #[test]
+    fn typing_scan_discovers_neighbours_and_announces_to_log() {
+        let mut app = App::new(Layout::default_dashboard());
+        type_command(&mut app, "dive");
+        type_command(&mut app, "scan");
+        assert_eq!(app.game.subnet.as_ref().unwrap().discovered.len(), 4);
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("3 new servers")));
+        assert!(app.logs[&2]
+            .lines
+            .iter()
+            .any(|l| l.contains("[scan]")));
+    }
+
+    #[test]
+    fn typing_cd_to_undiscovered_server_is_refused() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "dive");
+        type_command(&mut app, "cd vault-01");
+        assert_eq!(app.game.location_name(), "edge-gw");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("undiscovered")));
+    }
+
+    #[test]
+    fn typing_cd_moves_and_home_returns_to_homelab() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "dive");
+        type_command(&mut app, "scan");
+        type_command(&mut app, "cd db-01");
+        assert_eq!(app.game.location_name(), "db-01");
+        assert_eq!(app.shells[&1].prompt, "hacker@db-01:~$ ");
+        type_command(&mut app, "home");
+        assert!(app.game.at_homelab());
+        assert_eq!(app.shells[&1].prompt, "hacker@homelab:~$ ");
+        type_command(&mut app, "dive");
+        // Back where we were: discovery survived.
+        assert_eq!(app.game.location_name(), "db-01");
+    }
+
+    #[test]
+    fn typing_keys_and_where_report_game_state() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "keys");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("DF-LOW-7F3A")));
+        type_command(&mut app, "where");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("homelab")));
     }
 
     #[test]

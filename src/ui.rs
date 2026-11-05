@@ -8,7 +8,6 @@ use ratatui::Frame;
 
 use crate::app::App;
 use crate::layout::PaneContent;
-use crate::shell::PROMPT;
 
 /// Draw the whole screen: panes on top, a one-line status bar at the bottom.
 pub fn render(frame: &mut Frame, app: &mut App) {
@@ -65,6 +64,7 @@ fn render_pane(frame: &mut Frame, app: &mut App, id: u32, rect: Rect) {
     match content {
         PaneContent::Shell => render_shell(frame, app, id, inner, focused),
         PaneContent::Log => render_log(frame, app, id, inner),
+        PaneContent::Map => render_map(frame, app, inner),
         PaneContent::Sandbox => {
             let text = "SANDBOX — Faraday cage for captured AI shards.\n\nNot yet built. The shard engine arrives with\nmilestone 02 (Home and the cagebox).";
             let para = Paragraph::new(text).wrap(Wrap { trim: true });
@@ -93,7 +93,7 @@ fn render_shell(frame: &mut Frame, app: &App, id: u32, inner: Rect, focused: boo
         .map(|l| Line::from(l.as_str()))
         .collect();
     lines.push(Line::from(vec![
-        Span::styled(PROMPT, Style::default().fg(Color::Green)),
+        Span::styled(shell.prompt.clone(), Style::default().fg(Color::Green)),
         Span::raw(shell.input.clone()),
     ]));
     let para = Paragraph::new(lines);
@@ -101,11 +101,31 @@ fn render_shell(frame: &mut Frame, app: &App, id: u32, inner: Rect, focused: boo
     if focused {
         let cursor_x = inner
             .x
-            .saturating_add(PROMPT.len() as u16)
+            .saturating_add(shell.prompt.len() as u16)
             .saturating_add(shell.input.len() as u16);
         let cursor_y = inner.y.saturating_add(inner.height.saturating_sub(1));
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
+}
+
+fn render_map(frame: &mut Frame, app: &App, inner: Rect) {
+    let text = match &app.game.subnet {
+        Some(subnet) => subnet.map_lines().join("\n"),
+        None => {
+            let mut lines = vec![
+                "no subnet open — you are at the homelab.".to_string(),
+                String::new(),
+            ];
+            if app.game.parked.is_some() {
+                lines.push("a subnet is still open; 'dive' returns to it.".to_string());
+            } else {
+                lines.push("type 'dive' in a shell pane to open a subnet.".to_string());
+            }
+            lines.join("\n")
+        }
+    };
+    let para = Paragraph::new(text).wrap(Wrap { trim: true });
+    frame.render_widget(para, inner);
 }
 
 fn render_log(frame: &mut Frame, app: &App, id: u32, inner: Rect) {

@@ -9,13 +9,14 @@
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 
-/// What a pane shows. Only [`PaneContent::Shell`] and [`PaneContent::Log`]
-/// do anything in slice 01.1; Sandbox and Editor are selectable stubs until
+/// What a pane shows. [`PaneContent::Shell`], [`PaneContent::Log`], and
+/// [`PaneContent::Map`] work; Sandbox and Editor are selectable stubs until
 /// their slices arrive (see `README.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneContent {
     Shell,
     Log,
+    Map,
     Sandbox,
     Editor,
 }
@@ -25,16 +26,19 @@ impl PaneContent {
         match self {
             PaneContent::Shell => "shell",
             PaneContent::Log => "log",
+            PaneContent::Map => "map",
             PaneContent::Sandbox => "sandbox",
             PaneContent::Editor => "editor",
         }
     }
 
-    /// Cycle to the next content type: shell -> log -> sandbox -> editor.
+    /// Cycle to the next content type: shell -> log -> map -> sandbox ->
+    /// editor.
     pub fn next(self) -> PaneContent {
         match self {
             PaneContent::Shell => PaneContent::Log,
-            PaneContent::Log => PaneContent::Sandbox,
+            PaneContent::Log => PaneContent::Map,
+            PaneContent::Map => PaneContent::Sandbox,
             PaneContent::Sandbox => PaneContent::Editor,
             PaneContent::Editor => PaneContent::Shell,
         }
@@ -42,7 +46,10 @@ impl PaneContent {
 
     /// True once the type has a working implementation in this slice.
     pub fn is_implemented(self) -> bool {
-        matches!(self, PaneContent::Shell | PaneContent::Log)
+        matches!(
+            self,
+            PaneContent::Shell | PaneContent::Log | PaneContent::Map
+        )
     }
 }
 
@@ -621,10 +628,11 @@ mod tests {
     }
 
     #[test]
-    fn cycle_content_walks_all_four_types() {
+    fn cycle_content_walks_all_five_types() {
         let mut layout = Layout::new();
         let expected = [
             PaneContent::Log,
+            PaneContent::Map,
             PaneContent::Sandbox,
             PaneContent::Editor,
             PaneContent::Shell,
