@@ -85,6 +85,8 @@ impl ShellState {
                 self.lines.push("  run <name>      compile and run a saved script".to_string());
                 self.lines.push("  compile <name>  compile a script without running it".to_string());
                 self.lines.push("  manual          the starter manual for Pipe".to_string());
+                self.lines.push("  save            save wallet, keys, dive, and tutorial progress".to_string());
+                self.lines.push("  tutorial [skip|restart]  show the current tutorial step".to_string());
                 self.lines.push(
                     "  (cycle a pane to 'map' with Ctrl-W t to see the subnet)".to_string(),
                 );

@@ -9,12 +9,16 @@ conventional code cannot.
 This repository is the native terminal client (Rust + ratatui + crossterm).
 The game is built slice by slice; see [SLICES.md](SLICES.md) for the plan.
 
-## Status — slice 01.6: write and run scripts
+## Status — slice 01.7: tutorial and persistence
 
 The client boots straight into a tiling terminal. You can split, resize,
 close, and refocus panes, choose what each pane shows, and your layout is
-saved between sessions. You start at the homelab holding one decrypted
-low-tier routing key (`DF-LOW-7F3A`); `dive` opens a procedurally generated
+saved between sessions. On a first boot the terminal itself teaches the
+core loop in six steps — dive, scan, move, breach, drain, home — each
+step naming one action, and your own command output advancing to the
+next. You start at the homelab holding one decrypted low-tier routing
+key (`DF-LOW-7F3A`); the tutorial hands it to you in step one — already
+decrypted, no shards needed — and `dive` opens a procedurally generated
 subnet of 15 to 100 servers, `scan` discovers adjacent servers, `cd` moves
 between them, and the map pane shows what you've found. Local-only: no
 server, no networking yet.
@@ -92,11 +96,32 @@ when another is parked at the homelab (the parked one is abandoned).
 Generation is deterministic: the same seed always builds the same tree,
 with the same server names, addresses, and vaults.
 
-Dive and wallet state are per-session: quitting returns you to the homelab
-with the starter key and an empty wallet. Encrypted keys/decryption arrive
-with milestone 30. Trace never decays within a dive, and the dive clock
-keeps running while a subnet is parked at the homelab — jack back in after
-the window and the collapse is waiting for you.
+Dive and wallet state now persist between sessions. Quitting saves
+your routing keys, wallet credits, the open subnet (or the parked one),
+and tutorial progress to a local save file; launching again restores
+them, and the dive behaves like the one you left — same servers,
+same discovery, same lock progress, same Trace. A subnet is fully
+determined by its seed, so the save stores the seed plus what changed;
+loading regenerates the subnet and re-applies the deltas. The dive
+window keeps running while you're away: quit with an hour left and
+come back two hours later, and the collapse is waiting for you when
+you launch, exactly as a parked subnet collapses when its window runs
+out. `save` writes the save now; the client also saves on exit.
+A corrupt save, an unknown save version, or a save whose contents
+don't match what its seed regenerates is rejected with a warning and
+a fresh start — never a crash, never a half-loaded game. Scripts are
+still plain files in the scripts directory. Server-side persistence
+is a later milestone, once the server exists. Encrypted keys and
+decryption arrive with milestone 30. Trace never decays within a
+dive, and the dive clock keeps running while a subnet is parked at
+the homelab — jack back in after the window and the collapse is
+waiting for you.
+
+The tutorial is the in-terminal half only: the 3D presentation half
+lives in milestone 02. `tutorial` shows the current step, `tutorial
+skip` dismisses it, `tutorial restart` runs it again from the top.
+Tutorial progress is part of the save, so quitting mid-tutorial
+resumes where you left off.
 
 ## Build and run
 
@@ -157,6 +182,8 @@ Inside a focused **shell** pane, type to enter commands; `Enter` runs them,
 | `run <name>` | Compile and run a saved script |
 | `compile <name>` | Compile a script without running it |
 | `manual` | Print the starter manual for Pipe |
+| `save` | Save wallet, keys, dive, and tutorial progress now |
+| `tutorial [skip\|restart]` | Show the current tutorial step |
 
 Pipe programs are pipelines of stages joined by `|`. Sources come first
 — `servers` (discovered servers, with name/address/neighbours/vault/depth),
@@ -214,3 +241,19 @@ Names are normalized: surrounding whitespace is trimmed, `.pipe` is
 appended if missing, and names containing `/`, `\`, or `..` are refused.
 `edit` opens an existing script or starts a new one; `run` and `compile`
 read the saved file.
+
+## Save file
+
+The game — routing keys, wallet credits, the open and parked subnets,
+tutorial progress — is saved as versioned JSON to:
+
+- `$HACKERGAME_SAVE_FILE` if set, otherwise
+- `$XDG_CONFIG_HOME/hackergame/save.json`, or
+- `$HOME/.config/hackergame/save.json`
+
+The client saves on exit and loads on launch; `save` writes it now.
+A subnet is stored as its seed plus what changed (position, discovery,
+Trace, vault lock/drain state), so a save is small and a load rebuilds
+the dive from the seed. Delete the file to start over with a fresh
+game and the tutorial from step one. A corrupt or mismatched save is
+rejected with a warning and a fresh start.
