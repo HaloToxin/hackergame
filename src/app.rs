@@ -18,7 +18,9 @@ use crate::game::Game;
 use crate::layout::{FocusDir, Layout, PaneContent, SplitDirection};
 use crate::logpane::LogState;
 use crate::pipe::run_pipe;
+use crate::save;
 use crate::shell::ShellState;
+use crate::tutorial::TutorialState;
 
 /// Fraction of the area a resize step moves (5%).
 const RESIZE_STEP: f32 = 0.05;
@@ -34,6 +36,10 @@ pub struct App {
     /// Dive session: routing keys, the open subnet, and where the player
     /// is (homelab until they `dive`). Slice 01.2.
     pub game: Game,
+    /// Tutorial progress (slice 01.7).
+    pub tutorial: TutorialState,
+    /// Where the game save lives (slice 01.7; overridable in tests).
+    pub save_path: PathBuf,
     pub prefix_pending: bool,
     pub should_quit: bool,
     pub status: String,
@@ -51,6 +57,8 @@ impl App {
             editors: HashMap::new(),
             scripts_dir: crate::scripts::scripts_dir(),
             game: Game::new(),
+            tutorial: TutorialState::new(),
+            save_path: crate::save::save_path(),
             prefix_pending: false,
             should_quit: false,
             status: String::new(),
@@ -64,6 +72,30 @@ impl App {
     pub fn announce(&mut self, line: &str) {
         for log in self.logs.values_mut() {
             log.push(line);
+        }
+    }
+
+    /// Restore a loaded game and tutorial, and keep the prompts in sync
+    /// with the restored location (slice 01.7).
+    pub fn restore_game(&mut self, game: Game, tutorial: TutorialState) {
+        self.game = game;
+        self.tutorial = tutorial;
+        self.sync_prompt();
+    }
+
+    /// Start the tutorial on a fresh boot: the intro and the first step
+    /// go into every shell, the first step into every log (slice 01.7).
+    pub fn start_tutorial(&mut self) {
+        let first = self.tutorial.current_line(&self.game);
+        let intro = "TUTORIAL — new here? This terminal teaches the core loop in six steps, as you do it. (`tutorial skip` dismisses it, `tutorial` shows the current step.)";
+        for shell in self.shells.values_mut() {
+            shell.lines.push(intro.to_string());
+            if let Some(line) = &first {
+                shell.lines.push(line.clone());
+            }
+        }
+        if let Some(line) = first {
+            self.announce(&line);
         }
     }
 
@@ -305,6 +337,58 @@ impl App {
                 },
             },
             "manual" => (crate::manual::manual_lines(), None),
+            // --- Slice 01.7: save and tutorial ---
+            "save" => {
+                let path = self.save_path.clone();
+                match save::save_game_to(&self.game, &self.tutorial, &path) {
+                    Ok(()) => {
+                        let dive_note = if let Some(subnet) = &self.game.subnet {
+                            format!("subnet {} (seed {})", subnet.name, subnet.seed)
+                        } else if let Some(parked) = &self.game.parked {
+                            format!("subnet {} parked (seed {})", parked.name, parked.seed)
+                        } else {
+                            "no dive open".to_string()
+                        };
+                        (
+                            vec![format!(
+                                "saved — wallet {} credits, {}; {}",
+                                self.game.credits,
+                                dive_note,
+                                path.display()
+                            )],
+                            Some("[save] progress saved".to_string()),
+                        )
+                    }
+                    Err(e) => (vec![format!("could not save: {e}")], None),
+                }
+            }
+            "tutorial" => {
+                let out = match args.first().copied() {
+                    Some("skip") => {
+                        self.tutorial.skip();
+                        vec![
+                            "tutorial dismissed — `tutorial restart` brings it back."
+                                .to_string(),
+                        ]
+                    }
+                    Some("restart") => {
+                        self.tutorial.restart();
+                        vec![self.tutorial.current_line(&self.game).unwrap_or_else(|| {
+                            "tutorial is done.".to_string()
+                        })]
+                    }
+                    Some(other) => vec![format!(
+                        "usage: tutorial [skip|restart] — unknown option '{other}'"
+                    )],
+                    None => match self.tutorial.current_line(&self.game) {
+                        Some(line) => vec![line],
+                        None => vec![
+                            "tutorial complete — `tutorial restart` runs it again.".to_string(),
+                        ],
+                    },
+                };
+                (out, None)
+            }
             _ => {
                 if let Some(shell) = self.shells.get_mut(&shell_id) {
                     shell.execute_local(cmd);
@@ -323,6 +407,12 @@ impl App {
             }
             lines.extend(collapse);
         }
+        // Tutorial (slice 01.7): the player's own actions advance it;
+        // the next step is shown in the shell and announced to the log.
+        let tutorial_line = self.tutorial.note_lines(&self.game, &lines);
+        if let Some(next) = &tutorial_line {
+            lines.push(next.clone());
+        }
         if let Some(shell) = self.shells.get_mut(&shell_id) {
             for line in lines {
                 shell.lines.push(line);
@@ -330,6 +420,9 @@ impl App {
         }
         if let Some(log) = log_line {
             self.announce(&log);
+        }
+        if let Some(tut) = tutorial_line {
+            self.announce(&tut);
         }
         self.sync_prompt();
     }
@@ -1043,5 +1136,85 @@ mod tests {
         prefix(&mut app);
         app.handle_key(key(KeyCode::Char('x')));
         assert!(!app.logs.contains_key(&2));
+    }
+
+    // --- Slice 01.7: save and tutorial ---
+
+    #[test]
+    fn typing_save_writes_a_save_file_that_reloads() {
+        let mut app = App::new(Layout::default_dashboard());
+        app.save_path = std::env::temp_dir()
+            .join(format!("hackergame-app-save-{}.json", std::process::id()));
+        type_command(&mut app, "dive 42");
+        type_command(&mut app, "scan");
+        type_command(&mut app, "save");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("saved — wallet")));
+        assert!(app.logs.values().any(|log| log
+            .lines
+            .iter()
+            .any(|l| l.contains("[save] progress saved"))));
+        let data = crate::save::load_game_from(&app.save_path)
+            .expect("load")
+            .expect("save present");
+        let (loaded, _) = crate::save::game_from_save(&data).expect("rebuild");
+        assert_eq!(loaded.subnet.as_ref().unwrap().seed, 42);
+        assert!(loaded.subnet.as_ref().unwrap().discovered.len() > 1);
+        let _ = std::fs::remove_file(&app.save_path);
+    }
+
+    #[test]
+    fn the_tutorial_advances_as_you_play_the_loop() {
+        let mut app = App::new(Layout::new());
+        assert!(app.tutorial.is_active());
+        assert_eq!(app.tutorial.step, 0);
+        type_command(&mut app, "dive 42");
+        assert_eq!(app.tutorial.step, 1);
+        type_command(&mut app, "scan");
+        assert_eq!(app.tutorial.step, 2);
+        let child = app.game.subnet.as_ref().unwrap().servers[0].neighbours[0];
+        let name = app.game.subnet.as_ref().unwrap().servers[child]
+            .name
+            .clone();
+        type_command(&mut app, &format!("cd {name}"));
+        assert_eq!(app.tutorial.step, 3);
+        // The next step's line is in the shell output.
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("TUTORIAL 4/6")));
+    }
+
+    #[test]
+    fn tutorial_skip_show_and_restart_work_from_the_shell() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "tutorial");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("TUTORIAL 1/6")));
+        type_command(&mut app, "tutorial skip");
+        assert!(app.tutorial.done);
+        type_command(&mut app, "dive 42");
+        assert_eq!(app.tutorial.step, crate::tutorial::STEP_COUNT);
+        type_command(&mut app, "tutorial restart");
+        assert!(!app.tutorial.done);
+        assert_eq!(app.tutorial.step, 0);
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("TUTORIAL 1/6")));
+    }
+
+    #[test]
+    fn restore_game_syncs_the_prompt_to_the_loaded_location() {
+        let mut game = Game::new();
+        game.dive(None, Some(42));
+        let mut app = App::new(Layout::new());
+        assert_eq!(app.shells[&1].prompt, "hacker@homelab:~$ ");
+        app.restore_game(game, TutorialState::new());
+        assert_eq!(app.shells[&1].prompt, "hacker@edge-gw:~$ ");
     }
 }

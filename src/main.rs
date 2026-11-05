@@ -10,6 +10,8 @@
 //! Slice 01.6: write and run scripts — the editor, saved scripts,
 //! breach scripts, the starter manual (issues #22, #68, #69, #70,
 //! #104, #105, #106, #109).
+//! Slice 01.7: tutorial and persistence — the in-terminal tutorial and
+//! the local game save (issues #209, #229, #277).
 
 mod app;
 mod editor;
@@ -21,14 +23,16 @@ mod manual;
 mod persist;
 mod pipe;
 mod rng;
+mod save;
 mod scripts;
 mod shell;
 mod subnet;
+mod tutorial;
 mod ui;
 mod vm;
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::execute;
@@ -54,6 +58,51 @@ fn main() -> io::Result<()> {
     if let Some(note) = boot_note {
         app.announce(&note);
     }
+    // Slice 01.7: restore the local save when there is one. A missing
+    // save starts fresh with the tutorial; a broken one warns and does
+    // the same, never a crash and never a half-loaded game.
+    match save::load_game() {
+        Ok(Some(data)) => match save::game_from_save(&data) {
+            Ok((game, tutorial)) => {
+                let credits = game.credits;
+                let dive_note = match (&game.subnet, &game.parked) {
+                    (Some(s), _) => format!("in subnet {} (seed {})", s.name, s.seed),
+                    (None, Some(p)) => {
+                        format!("subnet {} parked (seed {})", p.name, p.seed)
+                    }
+                    (None, None) => "at the homelab".to_string(),
+                };
+                let tut_note = if tutorial.is_active() {
+                    format!(", tutorial resumes at step {}", tutorial.step + 1)
+                } else {
+                    String::new()
+                };
+                app.restore_game(game, tutorial);
+                // A dive whose window ran out while the player was away
+                // collapses now, not on the next command.
+                let collapse = app.game.tick(Instant::now());
+                for line in &collapse {
+                    app.announce(line);
+                }
+                app.announce(&format!(
+                    "[save] loaded — wallet {credits} credits, {dive_note}{tut_note}"
+                ));
+            }
+            Err(e) => {
+                app.announce(&format!(
+                    "[warn] saved game unreadable ({e}); started fresh"
+                ));
+                app.start_tutorial();
+            }
+        },
+        Ok(None) => app.start_tutorial(),
+        Err(e) => {
+            app.announce(&format!(
+                "[warn] saved game unreadable ({e}); started fresh"
+            ));
+            app.start_tutorial();
+        }
+    }
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -74,6 +123,10 @@ fn main() -> io::Result<()> {
     match persist::save(&app.layout) {
         Ok(()) => println!("layout saved to {}", persist::layout_path().display()),
         Err(e) => eprintln!("warning: could not save layout: {e}"),
+    }
+    match save::save_game(&app.game, &app.tutorial) {
+        Ok(()) => println!("game saved to {}", save::save_path().display()),
+        Err(e) => eprintln!("warning: could not save game: {e}"),
     }
     Ok(())
 }
