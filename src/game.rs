@@ -3,21 +3,109 @@
 //! Slice 01.2 (issues #12, #24, #25, #278): the player starts at the
 //! homelab holding one decrypted low-tier routing key. `dive` opens the
 //! seeded subnet with it; `scan`, `cd`, `home`, `keys`, and `where` work
-//! the dive from there. No locks, Trace, vaults, wallet, or scripting
-//! here — those are slices 01.3/01.5/01.6. Dive state is per-session for
-//! now: quitting returns the player to the homelab with the starter key.
+//! the dive from there.
+//!
+//! Slice 01.3 (issues #30–#36, #39, #95, #96, #274, #276): the dive has
+//! stakes. Vaults behind multi-stage locks pay credits into a wallet;
+//! every noisy action raises the subnet's global Trace Threshold, and the
+//! subnet collapses at 100% Trace or when its real-time window (from the
+//! routing key's rarity tier) runs out. A collapse keeps the wallet and
+//! the key but loses the subnet. There is no plain countdown anywhere:
+//! the time left is read from an uptime-style estimate (`uptime`).
+//! Dive and wallet state are per-session for now: quitting returns the
+//! player to the homelab with the starter key and an empty wallet.
 //! Encrypted keys and decryption arrive in milestone 30.
 
-use crate::subnet::Subnet;
+use std::time::{Duration, Instant};
+
+use crate::subnet::{Breach, Drain, Subnet};
 
 /// The starter key: decrypted, low-tier, enough to open the seeded subnet.
 pub const STARTER_KEY: &str = "DF-LOW-7F3A";
+
+/// Trace raised by each noisy action (issue #33). Tuned so a careful
+/// full clear of all four vaults lands at 92% — tense, with room for a
+/// couple of wrong turns; sloppy play (scan-spam) collapses the dive.
+pub const TRACE_SCAN: u8 = 4;
+pub const TRACE_MOVE: u8 = 1;
+pub const TRACE_BREACH: u8 = 3;
+pub const TRACE_DRAIN: u8 = 6;
+
+/// Dive window by routing-key rarity tier (issue #31: 1–3 hours). Only
+/// low-tier keys exist so far; mid/high tiers arrive with key rarity
+/// (milestone 30).
+pub fn window_for_key(key: &str) -> Duration {
+    if key.contains("HIGH") {
+        Duration::from_secs(3 * 3600)
+    } else if key.contains("MID") {
+        Duration::from_secs(2 * 3600)
+    } else {
+        Duration::from_secs(3600)
+    }
+}
+
+/// Tier name for a window, for the `uptime` readout.
+fn tier_name(window: Duration) -> &'static str {
+    if window >= Duration::from_secs(3 * 3600) {
+        "high-tier"
+    } else if window >= Duration::from_secs(2 * 3600) {
+        "mid-tier"
+    } else {
+        "low-tier"
+    }
+}
+
+/// "1h 5m" / "1h" / "12m" / "47s" — for uptime readouts.
+fn fmt_span(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{}h", secs / 3600)
+        } else {
+            format!("{}h {}m", secs / 3600, mins)
+        }
+    } else if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+/// "1h 5m" / "1h" / "25m" — for hour/minute estimates.
+fn fmt_hm(mins: u64) -> String {
+    if mins >= 60 {
+        if mins.is_multiple_of(60) {
+            format!("{}h", mins / 60)
+        } else {
+            format!("{}h {}m", mins / 60, mins % 60)
+        }
+    } else {
+        format!("{}m", mins)
+    }
+}
+
+/// Estimated time left, rounded down to the nearest 5 minutes (#274).
+/// Deliberately an estimate, never a live countdown (#276).
+fn fmt_estimate(left: Duration) -> String {
+    if left.is_zero() {
+        return "none — the window is up".to_string();
+    }
+    let mins = left.as_secs() / 60;
+    if mins < 5 {
+        return "under 5m".to_string();
+    }
+    let rounded = (mins / 5) * 5;
+    format!("~{}", fmt_hm(rounded))
+}
 
 /// The player's session: what they hold and where they are.
 #[derive(Debug)]
 pub struct Game {
     /// Routing keys held (decrypted).
     pub keys: Vec<String>,
+    /// Credits held in the wallet (issues #95/#96).
+    pub credits: u64,
     /// The open subnet, if the player has dived. None means homelab.
     pub subnet: Option<Subnet>,
     /// A subnet the player jacked out of with `home`: discovery and
@@ -29,6 +117,7 @@ impl Game {
     pub fn new() -> Self {
         Game {
             keys: vec![STARTER_KEY.to_string()],
+            credits: 0,
             subnet: None,
             parked: None,
         }
@@ -77,17 +166,33 @@ impl Game {
                 }
             },
         };
-        // A parked subnet (jacked out of with `home`) is returned to as-is;
-        // otherwise the key opens a fresh seeded subnet.
-        if let Some(subnet) = self.parked.take() {
-            let at = subnet.current_server().name.to_string();
-            let name = subnet.name.to_string();
-            self.subnet = Some(subnet);
+        let now = Instant::now();
+        // A parked subnet (jacked out of with `home`) is returned to as-is
+        // — unless it collapsed while parked, in which case it is gone and
+        // the key opens a fresh subnet instead.
+        if let Some(parked) = self.parked.take() {
+            if parked.collapsed(now) {
+                let mut lines = self.collapse_lines(&parked, now);
+                lines.push(format!(
+                    "key {key} accepted — opening a fresh subnet {}",
+                    parked.name
+                ));
+                let entry = Subnet::seeded(window_for_key(&key));
+                let entry_name = entry.current_server().name.to_string();
+                self.subnet = Some(entry);
+                lines.push(format!(
+                    "jacked in at {entry_name}. 'scan' to look around, 'map' pane to see the subnet."
+                ));
+                return lines;
+            }
+            let at = parked.current_server().name.to_string();
+            let name = parked.name.to_string();
+            self.subnet = Some(parked);
             return vec![format!(
                 "key {key} accepted — returning to subnet {name} at {at}"
             )];
         }
-        let subnet = Subnet::seeded();
+        let subnet = Subnet::seeded(window_for_key(&key));
         let name = subnet.name.to_string();
         let entry = subnet.current_server().name.to_string();
         self.subnet = Some(subnet);
@@ -112,13 +217,18 @@ impl Game {
     }
 
     /// Scan from the current server, discovering adjacent servers (#28).
+    /// Scanning is noisy: it raises Trace (#33).
     pub fn scan(&mut self) -> Vec<String> {
         let Some(subnet) = self.subnet.as_mut() else {
             return vec!["nothing to scan from the homelab — 'dive' first".to_string()];
         };
         let fresh = subnet.scan();
+        subnet.add_trace(TRACE_SCAN);
         if fresh.is_empty() {
-            vec!["scan complete — nothing new adjacent".to_string()]
+            vec![format!(
+                "scan complete — nothing new adjacent (trace {}%)",
+                subnet.trace
+            )]
         } else {
             let mut lines = vec![format!(
                 "scan complete — {} new {}:",
@@ -134,6 +244,7 @@ impl Game {
     }
 
     /// Move to a discovered adjacent server (#25: moving through the dive).
+    /// Moving is quiet but not silent: it raises Trace a little (#33).
     pub fn move_to(&mut self, name: &str) -> Vec<String> {
         let Some(subnet) = self.subnet.as_mut() else {
             return vec!["you are at the homelab — 'dive' first".to_string()];
@@ -153,8 +264,136 @@ impl Game {
             )];
         }
         subnet.move_to(idx);
+        subnet.add_trace(TRACE_MOVE);
         let s = subnet.current_server();
         vec![format!("now at {} ({}) — {}", s.name, s.address, s.blurb)]
+    }
+
+    /// Crack one stage of the lock on the current server's vault (#36).
+    pub fn breach(&mut self) -> Vec<String> {
+        let Some(subnet) = self.subnet.as_mut() else {
+            return vec!["you are at the homelab — 'dive' first".to_string()];
+        };
+        match subnet.breach_current() {
+            Breach::NoVault => vec![format!(
+                "no lock on {} — nothing to breach here",
+                subnet.current_server().name
+            )],
+            Breach::AlreadyDrained => {
+                vec!["this vault is already drained".to_string()]
+            }
+            Breach::AlreadyOpen => {
+                vec!["the lock is already open — 'drain' to empty the vault".to_string()]
+            }
+            Breach::Cracked(left) => {
+                subnet.add_trace(TRACE_BREACH);
+                vec![format!(
+                    "breach stage cracked — {left} stage{} left on this lock (trace {}%)",
+                    if left == 1 { "" } else { "s" },
+                    subnet.trace
+                )]
+            }
+            Breach::Opened => {
+                subnet.add_trace(TRACE_BREACH);
+                vec![format!(
+                    "lock open — the vault can be drained now (trace {}%)",
+                    subnet.trace
+                )]
+            }
+        }
+    }
+
+    /// Drain the vault on the current server into the wallet (#39).
+    pub fn drain(&mut self) -> Vec<String> {
+        let Some(subnet) = self.subnet.as_mut() else {
+            return vec!["you are at the homelab — 'dive' first".to_string()];
+        };
+        match subnet.drain_current() {
+            Drain::NoVault => vec!["no vault on this server".to_string()],
+            Drain::Locked(left) => vec![format!(
+                "the vault is still locked — {left} stage{} left (try 'breach')",
+                if left == 1 { "" } else { "s" }
+            )],
+            Drain::AlreadyDrained => {
+                vec!["this vault is already drained".to_string()]
+            }
+            Drain::Drained(amount) => {
+                subnet.add_trace(TRACE_DRAIN);
+                self.credits += amount;
+                vec![format!(
+                    "drained {amount} credits into your wallet (balance: {} cr, trace {}%)",
+                    self.credits, subnet.trace
+                )]
+            }
+        }
+    }
+
+    /// Show the current server's vault and lock state (#36, #39).
+    pub fn vault_status(&self) -> Vec<String> {
+        let Some(subnet) = &self.subnet else {
+            return vec!["you are at the homelab — 'dive' first".to_string()];
+        };
+        let s = subnet.current_server();
+        match &s.vault {
+            None => vec![format!("no vault on {} — nothing locked here", s.name)],
+            Some(v) if v.drained => vec![format!(
+                "vault on {} — drained ({} cr taken)",
+                s.name, v.credits
+            )],
+            Some(v) if v.is_open() => vec![format!(
+                "vault on {} — lock open, {} credits inside ('drain' to take them)",
+                s.name, v.credits
+            )],
+            Some(v) => vec![format!(
+                "vault on {} — lock {}/{} stages cracked ('breach' to crack the next)",
+                s.name, v.stages_cracked, v.stages_total
+            )],
+        }
+    }
+
+    /// Show the subnet's global Trace Threshold (#32).
+    pub fn trace_status(&self) -> Vec<String> {
+        let Some(subnet) = self.subnet.as_ref().or(self.parked.as_ref()) else {
+            return vec!["no dive active — 'dive' to open a subnet".to_string()];
+        };
+        let advice = match subnet.trace {
+            0..=24 => "the grid hasn't noticed you",
+            25..=49 => "keep it quiet",
+            50..=74 => "the grid is watching — loud moves will end this dive",
+            _ => "one more loud move could collapse the subnet",
+        };
+        vec![format!(
+            "trace {}% ({}) — {advice}",
+            subnet.trace,
+            subnet.trace_band()
+        )]
+    }
+
+    /// Show the wallet balance (#96).
+    pub fn balance(&self) -> Vec<String> {
+        vec![format!("wallet: {} credits", self.credits)]
+    }
+
+    /// Uptime-style estimate of the time left in the dive (#274, as
+    /// rewritten by #276): an estimate, never a plain countdown.
+    pub fn uptime(&self, now: Instant) -> Vec<String> {
+        let Some(subnet) = self.subnet.as_ref().or(self.parked.as_ref()) else {
+            return vec!["no dive active — 'dive' to open a subnet".to_string()];
+        };
+        vec![
+            format!("subnet {} up {}", subnet.name, fmt_span(subnet.elapsed(now))),
+            format!(
+                "trace {}% ({}) · window ~{} ({} key)",
+                subnet.trace,
+                subnet.trace_band(),
+                fmt_span(subnet.window),
+                tier_name(subnet.window)
+            ),
+            format!(
+                "est. remaining {} — an estimate, not a countdown",
+                fmt_estimate(subnet.time_left(now))
+            ),
+        ]
     }
 
     /// List the routing keys held (#278).
@@ -178,16 +417,81 @@ impl Game {
                 vec![
                     format!("in subnet {} — at {} ({})", subnet.name, s.name, s.address),
                     format!("  {}", s.blurb),
-                    format!("  {} of {} servers discovered", subnet.discovered.len(), subnet.servers.len()),
+                    format!(
+                        "  {} of {} servers discovered · trace {}% ({})",
+                        subnet.discovered.len(),
+                        subnet.servers.len(),
+                        subnet.trace,
+                        subnet.trace_band()
+                    ),
+                    format!("  wallet: {} credits", self.credits),
                 ]
             }
             None => {
-                if self.parked.is_some() {
+                let mut lines = if self.parked.is_some() {
                     vec!["at the homelab — your starting node. A subnet is still open; 'dive' returns to it.".to_string()]
                 } else {
                     vec!["at the homelab — your starting node. 'dive' to open a subnet.".to_string()]
-                }
+                };
+                lines.push(format!("  wallet: {} credits", self.credits));
+                lines
             }
+        }
+    }
+
+    // --- Collapse (issues #31, #34, #35) ---
+
+    /// Lines announcing a collapse. Kept (#35): the wallet credits and
+    /// the routing key. Lost: the subnet — discovery, position, lock
+    /// progress, undrained vaults.
+    fn collapse_lines(&self, subnet: &Subnet, now: Instant) -> Vec<String> {
+        let reason = if subnet.trace_collapsed() {
+            "Trace hit 100%".to_string()
+        } else if subnet.time_collapsed(now) {
+            "its time window ran out".to_string()
+        } else {
+            "unknown causes".to_string()
+        };
+        vec![
+            format!("COLLAPSE — subnet {} is gone: {reason}.", subnet.name),
+            format!(
+                "kept: {} credits in your wallet, your routing key. lost: the subnet — discovery, lock progress, undrained vaults.",
+                self.credits
+            ),
+        ]
+    }
+
+    /// Check both the open and the parked subnet for collapse at `now`.
+    /// A collapsed subnet is dropped, never parked: the next `dive`
+    /// opens a fresh one. Returns the announcement lines, if any.
+    /// The app calls this after every command (the client is
+    /// event-driven, so a collapse lands the moment the player acts).
+    pub fn tick(&mut self, now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(subnet) = &self.subnet {
+            if subnet.collapsed(now) {
+                let subnet = self.subnet.take().unwrap();
+                lines.extend(self.collapse_lines(&subnet, now));
+            }
+        }
+        if let Some(parked) = &self.parked {
+            if parked.collapsed(now) {
+                let parked = self.parked.take().unwrap();
+                lines.extend(self.collapse_lines(&parked, now));
+            }
+        }
+        lines
+    }
+
+    /// Test helper: shift both subnets' open times back by `d`, so a
+    /// dive can be placed past its window without waiting real time.
+    #[cfg(test)]
+    fn age_subnets(&mut self, d: Duration) {
+        if let Some(s) = self.subnet.as_mut() {
+            s.opened_at -= d;
+        }
+        if let Some(s) = self.parked.as_mut() {
+            s.opened_at -= d;
         }
     }
 }
@@ -195,12 +499,15 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subnet::TRACE_MAX;
+
 
     #[test]
     fn new_game_starts_at_homelab_with_starter_key() {
         let game = Game::new();
         assert!(game.at_homelab());
         assert_eq!(game.keys, vec![STARTER_KEY.to_string()]);
+        assert_eq!(game.credits, 0);
         assert_eq!(game.location_name(), "homelab");
         assert_eq!(game.prompt(), "hacker@homelab:~$ ");
     }
@@ -307,5 +614,218 @@ mod tests {
         let lines = game.keys_list();
         assert!(lines.iter().any(|l| l.contains(STARTER_KEY)));
         assert!(lines.iter().any(|l| l.contains("decrypted, low-tier")));
+    }
+
+    // --- Slice 01.3: locks, Trace, collapse, vault, wallet ---
+
+    #[test]
+    fn window_for_key_depends_on_rarity_tier() {
+        assert_eq!(window_for_key("DF-LOW-7F3A"), Duration::from_secs(3600));
+        assert_eq!(window_for_key("DF-MID-1234"), Duration::from_secs(2 * 3600));
+        assert_eq!(window_for_key("DF-HIGH-ABCD"), Duration::from_secs(3 * 3600));
+        // Unknown keys default to the low-tier window.
+        assert_eq!(window_for_key("DF-???-0000"), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn scan_and_move_raise_trace() {
+        let mut game = Game::new();
+        game.dive(None);
+        assert_eq!(game.subnet.as_ref().unwrap().trace, 0);
+        game.scan();
+        assert_eq!(game.subnet.as_ref().unwrap().trace, TRACE_SCAN);
+        game.move_to("db-01");
+        assert_eq!(
+            game.subnet.as_ref().unwrap().trace,
+            TRACE_SCAN + TRACE_MOVE
+        );
+    }
+
+    #[test]
+    fn breach_and_drain_a_vault_pay_the_wallet() {
+        let mut game = Game::new();
+        game.dive(None);
+        // No vault on the entry gateway.
+        assert!(game.breach().iter().any(|l| l.contains("no lock")));
+        assert!(game.drain().iter().any(|l| l.contains("no vault")));
+        // Route to vault-01: edge-gw -> db-01 -> db-02 -> vault-01.
+        game.scan();
+        game.move_to("db-01");
+        game.scan();
+        game.move_to("db-02");
+        game.scan();
+        game.move_to("vault-01");
+        assert!(game.vault_status().iter().any(|l| l.contains("lock 0/3")));
+        assert!(game.drain().iter().any(|l| l.contains("still locked")));
+        assert!(game.breach().iter().any(|l| l.contains("2 stages left")));
+        assert!(game.breach().iter().any(|l| l.contains("1 stage left")));
+        assert!(game.breach().iter().any(|l| l.contains("lock open")));
+        assert!(game.breach().iter().any(|l| l.contains("already open")));
+        let lines = game.drain();
+        assert!(lines.iter().any(|l| l.contains("drained 500 credits")));
+        assert_eq!(game.credits, 500);
+        assert!(game.balance().iter().any(|l| l.contains("500 credits")));
+        assert!(game.drain().iter().any(|l| l.contains("already drained")));
+    }
+
+    #[test]
+    fn trace_collapse_ends_the_dive_but_keeps_the_wallet() {
+        let mut game = Game::new();
+        game.dive(None);
+        // Drain one vault first so there is something to keep.
+        game.scan();
+        game.move_to("files-01");
+        game.scan();
+        game.move_to("archive-01");
+        game.breach();
+        game.breach();
+        game.drain();
+        assert_eq!(game.credits, 150);
+        // Scan-spam the rest of the way to 100% Trace.
+        for _ in 0..30 {
+            if game.subnet.is_none() {
+                break;
+            }
+            game.scan();
+            if game.subnet.as_ref().unwrap().trace >= TRACE_MAX {
+                break;
+            }
+        }
+        let lines = game.tick(Instant::now());
+        assert!(game.subnet.is_none());
+        assert!(game.parked.is_none());
+        assert_eq!(game.credits, 150);
+        assert!(lines.iter().any(|l| l.contains("COLLAPSE")));
+        assert!(lines.iter().any(|l| l.contains("Trace hit 100%")));
+        assert!(lines.iter().any(|l| l.contains("kept: 150 credits")));
+        // A fresh dive opens a new subnet with fresh vaults.
+        game.dive(None);
+        assert!(game.subnet.is_some());
+        assert_eq!(game.subnet.as_ref().unwrap().trace, 0);
+    }
+
+    #[test]
+    fn time_collapse_ends_a_parked_dive() {
+        let mut game = Game::new();
+        game.dive(None);
+        game.scan();
+        game.home();
+        assert!(game.parked.is_some());
+        // Jump past the window: the parked subnet collapses on tick.
+        let later = Instant::now() + Duration::from_secs(3601);
+        let lines = game.tick(later);
+        assert!(game.parked.is_none());
+        assert!(lines.iter().any(|l| l.contains("COLLAPSE")));
+        assert!(lines.iter().any(|l| l.contains("time window ran out")));
+    }
+
+    #[test]
+    fn dive_into_a_collapsed_parked_subnet_opens_a_fresh_one() {
+        let mut game = Game::new();
+        game.dive(None);
+        game.home();
+        assert!(game.parked.is_some());
+        // Age the parked subnet past its window without ticking: the
+        // collapse is discovered by `dive` itself.
+        game.age_subnets(Duration::from_secs(3601));
+        let lines = game.dive(None);
+        assert!(lines.iter().any(|l| l.contains("COLLAPSE")));
+        assert!(lines.iter().any(|l| l.contains("opening a fresh subnet")));
+        assert!(game.subnet.is_some());
+        assert_eq!(game.subnet.as_ref().unwrap().trace, 0);
+    }
+
+    #[test]
+    fn uptime_estimates_time_left_without_a_countdown() {
+        let mut game = Game::new();
+        game.dive(None);
+        let lines = game.uptime(Instant::now());
+        let text = lines.join("\n");
+        assert!(text.contains("up 0s") || text.contains("up 1s"));
+        assert!(text.contains("trace 0% (quiet)"));
+        assert!(text.contains("window ~1h (low-tier key)"));
+        assert!(text.contains("an estimate, not a countdown"));
+        // A fresh dive shows ~55m: the estimate rounds down to 5 minutes,
+        // so the few seconds already elapsed cost the top bucket.
+        assert!(text.contains("est. remaining ~55m"));
+        // Halfway through the window the estimate rounds down to 5 minutes.
+        let half = Instant::now() + Duration::from_secs(31 * 60);
+        let lines = game.uptime(half);
+        assert!(lines.iter().any(|l| l.contains("est. remaining ~25m")));
+        // No dive at all: plain message.
+        let game = Game::new();
+        assert!(game
+            .uptime(Instant::now())
+            .iter()
+            .any(|l| l.contains("no dive active")));
+    }
+
+    #[test]
+    fn trace_status_reads_the_threshold() {
+        let mut game = Game::new();
+        assert!(game
+            .trace_status()
+            .iter()
+            .any(|l| l.contains("no dive active")));
+        game.dive(None);
+        assert!(game
+            .trace_status()
+            .iter()
+            .any(|l| l.contains("trace 0% (quiet)")));
+        game.scan();
+        assert!(game
+            .trace_status()
+            .iter()
+            .any(|l| l.contains("trace 4% (quiet)")));
+    }
+
+    #[test]
+    fn full_clear_of_all_four_vaults_stays_under_100_trace() {
+        let mut game = Game::new();
+        game.dive(None);
+        // archive-01: scan, cd files-01, scan, cd archive-01, breach x2, drain.
+        game.scan();
+        game.move_to("files-01");
+        game.scan();
+        game.move_to("archive-01");
+        game.breach();
+        game.breach();
+        game.drain();
+        // db-02: back to edge-gw, cd db-01, scan, cd db-02, scan, breach x2, drain.
+        game.move_to("files-01");
+        game.move_to("edge-gw");
+        game.move_to("db-01");
+        game.scan();
+        game.move_to("db-02");
+        game.scan();
+        game.breach();
+        game.breach();
+        game.drain();
+        // crm-01: back to edge-gw, cd web-01, scan, cd mail-01, scan, cd crm-01, breach x2, drain.
+        game.move_to("db-01");
+        game.move_to("edge-gw");
+        game.move_to("web-01");
+        game.scan();
+        game.move_to("mail-01");
+        game.scan();
+        game.move_to("crm-01");
+        game.breach();
+        game.breach();
+        game.drain();
+        // vault-01: back to db-02, cd vault-01, breach x3, drain.
+        game.move_to("mail-01");
+        game.move_to("web-01");
+        game.move_to("edge-gw");
+        game.move_to("db-01");
+        game.move_to("db-02");
+        game.move_to("vault-01");
+        game.breach();
+        game.breach();
+        game.breach();
+        game.drain();
+        assert_eq!(game.credits, 150 + 300 + 250 + 500);
+        let trace = game.subnet.as_ref().unwrap().trace;
+        assert!(trace < TRACE_MAX, "full clear hit {trace}% trace");
+        assert!(trace >= 80, "full clear too cheap at {trace}% trace");
     }
 }

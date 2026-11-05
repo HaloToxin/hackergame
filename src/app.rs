@@ -7,6 +7,7 @@
 //! horizontally, `+`/`-` resize vertically, `q` quit.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -133,6 +134,26 @@ impl App {
             }
             "keys" => (self.game.keys_list(), None),
             "where" => (self.game.where_am_i(), None),
+            "breach" => {
+                let out = self.game.breach();
+                let log = out
+                    .first()
+                    .filter(|l| l.contains("cracked") || l.contains("lock open"))
+                    .map(|l| format!("[breach] {l}"));
+                (out, log)
+            }
+            "drain" => {
+                let out = self.game.drain();
+                let log = out
+                    .first()
+                    .filter(|l| l.starts_with("drained "))
+                    .map(|l| format!("[vault] {l}"));
+                (out, log)
+            }
+            "vault" => (self.game.vault_status(), None),
+            "trace" => (self.game.trace_status(), None),
+            "balance" => (self.game.balance(), None),
+            "uptime" => (self.game.uptime(Instant::now()), None),
             _ => {
                 if let Some(shell) = self.shells.get_mut(&shell_id) {
                     shell.execute_local(cmd);
@@ -140,6 +161,17 @@ impl App {
                 return;
             }
         };
+        // Collapse check: the client is event-driven, so a collapse
+        // (Trace 100% or window run out) lands the moment the player acts.
+        let mut lines = lines;
+        let mut log_line = log_line;
+        let collapse = self.game.tick(Instant::now());
+        if !collapse.is_empty() {
+            if let Some(first) = collapse.first() {
+                log_line = Some(format!("[collapse] {first}"));
+            }
+            lines.extend(collapse);
+        }
         if let Some(shell) = self.shells.get_mut(&shell_id) {
             for line in lines {
                 shell.lines.push(line);
@@ -511,6 +543,99 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("homelab")));
+    }
+
+    #[test]
+    fn typing_breach_and_drain_pays_the_wallet_and_announces_to_log() {
+        let mut app = App::new(Layout::default_dashboard());
+        type_command(&mut app, "dive");
+        type_command(&mut app, "scan");
+        type_command(&mut app, "cd files-01");
+        type_command(&mut app, "scan");
+        type_command(&mut app, "cd archive-01");
+        type_command(&mut app, "vault");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("lock 0/2")));
+        type_command(&mut app, "drain");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("still locked")));
+        type_command(&mut app, "breach");
+        type_command(&mut app, "breach");
+        type_command(&mut app, "drain");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("drained 150 credits")));
+        assert_eq!(app.game.credits, 150);
+        type_command(&mut app, "balance");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("wallet: 150 credits")));
+        assert!(app.logs[&2]
+            .lines
+            .iter()
+            .any(|l| l.contains("[vault] drained 150 credits")));
+    }
+
+    #[test]
+    fn typing_trace_and_uptime_show_state_without_a_countdown() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "trace");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("no dive active")));
+        type_command(&mut app, "dive");
+        type_command(&mut app, "trace");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("trace 0% (quiet)")));
+        type_command(&mut app, "uptime");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("est. remaining")));
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("an estimate, not a countdown")));
+    }
+
+    #[test]
+    fn typing_scan_spam_collapses_the_dive_and_keeps_the_wallet() {
+        let mut app = App::new(Layout::default_dashboard());
+        type_command(&mut app, "dive");
+        type_command(&mut app, "scan");
+        type_command(&mut app, "cd files-01");
+        type_command(&mut app, "scan");
+        type_command(&mut app, "cd archive-01");
+        type_command(&mut app, "breach");
+        type_command(&mut app, "breach");
+        type_command(&mut app, "drain");
+        assert_eq!(app.game.credits, 150);
+        for _ in 0..25 {
+            type_command(&mut app, "scan");
+            if app.game.subnet.is_none() {
+                break;
+            }
+        }
+        assert!(app.game.subnet.is_none());
+        assert!(app.game.parked.is_none());
+        assert_eq!(app.game.credits, 150);
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("COLLAPSE")));
+        assert!(app.logs[&2]
+            .lines
+            .iter()
+            .any(|l| l.contains("[collapse]")));
     }
 
     #[test]

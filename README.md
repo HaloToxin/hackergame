@@ -9,7 +9,7 @@ conventional code cannot.
 This repository is the native terminal client (Rust + ratatui + crossterm).
 The game is built slice by slice; see [SLICES.md](SLICES.md) for the plan.
 
-## Status — slice 01.2: enter the subnet
+## Status — slice 01.3: locks, Trace, collapse, vault, wallet
 
 The client boots straight into a tiling terminal. You can split, resize,
 close, and refocus panes, choose what each pane shows, and your layout is
@@ -18,18 +18,38 @@ low-tier routing key (`DF-LOW-7F3A`); `dive` opens a hand-built 12-server
 subnet, `scan` discovers adjacent servers, `cd` moves between them, and the
 map pane shows what you've found. Local-only: no server, no networking yet.
 
+The dive now has stakes. Four servers hold vaults behind multi-stage locks
+(`breach` cracks one stage, `drain` empties an open vault into your wallet).
+Every noisy action raises the subnet's global Trace Threshold — `scan` +4,
+moving +1, each `breach` stage +3, `drain` +6 — and the subnet collapses at
+100% Trace or when its real-time window runs out (1 hour on the low-tier
+starter key; 2–3 hours on mid/high-tier keys, which don't exist yet). A
+collapse keeps your wallet credits and your routing key, and loses the
+subnet — discovery, lock progress, undrained vaults. A careful full clear
+of all four vaults (1,200 credits) lands at 92% Trace, so sloppy
+play collapses the dive instead.
+
+There is no plain countdown anywhere on screen. The time left is read from
+`uptime`, which estimates it (rounded to 5 minutes) the way `uptime` shows
+load — an estimate, not a countdown. `trace` shows the Threshold with a
+plain-language band (quiet / warm / hot / critical). The map pane header
+carries the current Trace level, and discovered vaults are marked `◆`.
+
 - **Working:** shell pane (local prompt plus dive commands), log pane
-  (scrolling boot log, now recording dive/scan/move events), and map pane
-  (tree of discovered servers; undiscovered servers stay hidden).
+  (scrolling boot log, now recording dive/scan/move/breach/drain/collapse
+  events), and map pane (tree of discovered servers; undiscovered servers
+  stay hidden; vaults marked `◆`; Trace in the header).
 - **Stubs (selectable, visibly marked):** sandbox pane (Faraday cage —
   arrives with the shard engine, milestone 02) and editor pane (in-game code
   editor — arrives with slice 01.6). They show a "not yet built" placeholder
   and do nothing else.
 
-Dive state is per-session: quitting returns you to the homelab with the
-starter key. The subnet itself is hand-built for this slice; procedural
-generation arrives with slice 01.4, and encrypted keys/decryption with
-milestone 30.
+Dive and wallet state are per-session: quitting returns you to the homelab
+with the starter key and an empty wallet. The subnet itself is hand-built
+for this slice; procedural generation arrives with slice 01.4, and
+encrypted keys/decryption with milestone 30. Trace never decays within a
+dive, and the dive clock keeps running while a subnet is parked at the
+homelab — jack back in after the window and the collapse is waiting for you.
 
 ## Build and run
 
@@ -77,6 +97,12 @@ Inside a focused **shell** pane, type to enter commands; `Enter` runs them,
 | `home` | Jack out to the homelab (the subnet stays open; `dive` returns to it) |
 | `keys` | List routing keys held |
 | `where` | Show where you are and how much of the subnet you've found |
+| `breach` | Crack one stage of the lock on this server's vault |
+| `drain` | Drain this server's open vault into your wallet |
+| `vault` | Show this server's vault and lock state |
+| `trace` | Show the subnet's global Trace Threshold |
+| `balance` | Show your wallet balance |
+| `uptime` | Estimate the time left in the dive (an estimate, not a countdown) |
 
 The shell prompt follows your location: `hacker@homelab:~$` at home,
 `hacker@<server>:~$` inside a subnet.
@@ -84,8 +110,10 @@ The shell prompt follows your location: `hacker@homelab:~$` at home,
 Inside a focused **log** pane, `Up`/`Down` (or `j`/`k`) scroll.
 
 The **map** pane shows the open subnet as a tree of discovered servers —
-`●` marks where you are, `○` marks other discovered servers. Undiscovered
-servers are hidden. With no subnet open it tells you to `dive` first.
+`●` marks where you are, `○` marks other discovered servers, `◆` marks a
+discovered vault (with its lock state, or `drained` once emptied).
+Undiscovered servers are hidden. The header line carries the current Trace
+level. With no subnet open it tells you to `dive` first.
 
 ## Layout file
 
