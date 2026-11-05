@@ -4,12 +4,15 @@
 //! Slice 01.2: enter the subnet (issues #12, #24, #25, #28, #29, #278).
 //! Slice 01.3: locks, Trace, collapse, vault, wallet (issues #30–#36,
 //! #39, #95, #96, #274, #276).
+//! Slice 01.4: procedural subnets (issues #27, #199).
 
 mod app;
 mod game;
+mod gen;
 mod layout;
 mod logpane;
 mod persist;
+mod rng;
 mod shell;
 mod subnet;
 mod ui;

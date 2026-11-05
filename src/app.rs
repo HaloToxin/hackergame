@@ -97,14 +97,30 @@ impl App {
         let args: Vec<&str> = parts.collect();
         let (lines, log_line) = match head {
             "dive" => {
-                let out = self.game.dive(args.first().copied());
-                let log = if self.game.subnet.is_some() {
-                    Some(format!("[dive] in subnet {}", self.game.subnet.as_ref().unwrap().name))
-                } else {
-                    None
+                // `dive [key] [seed]`: a bare number is a seed, not a key.
+                let (key, seed) = match args.first() {
+                    Some(first) if first.parse::<u64>().is_ok() => {
+                        (None, first.parse::<u64>().ok())
+                    }
+                    Some(first) => (
+                        Some(*first),
+                        args.get(1).and_then(|s| s.parse::<u64>().ok()),
+                    ),
+                    None => (None, None),
                 };
-                (out, log)
+                if args.len() > 1 && seed.is_none() {
+                    // Two args, and the second is not a number.
+                    let out = vec!["usage: dive [key] [seed] — the seed is a number".to_string()];
+                    (out, None)
+                } else {
+                    let out = self.game.dive(key, seed);
+                    let log = self.game.subnet.as_ref().map(|subnet| {
+                        format!("[dive] in subnet {} (seed {})", subnet.name, subnet.seed)
+                    });
+                    (out, log)
+                }
             }
+            "seed" => (self.game.seed_status(), None),
             "scan" => {
                 let out = self.game.scan();
                 let log = out
@@ -491,11 +507,15 @@ mod tests {
         let mut app = App::new(Layout::default_dashboard());
         type_command(&mut app, "dive");
         type_command(&mut app, "scan");
-        assert_eq!(app.game.subnet.as_ref().unwrap().discovered.len(), 4);
+        let root_degree = app.game.subnet.as_ref().unwrap().servers[0].neighbours.len();
+        assert_eq!(
+            app.game.subnet.as_ref().unwrap().discovered.len(),
+            1 + root_degree
+        );
         assert!(app.shells[&1]
             .lines
             .iter()
-            .any(|l| l.contains("3 new servers")));
+            .any(|l| l.contains("new server")));
         assert!(app.logs[&2]
             .lines
             .iter()
@@ -506,7 +526,16 @@ mod tests {
     fn typing_cd_to_undiscovered_server_is_refused() {
         let mut app = App::new(Layout::new());
         type_command(&mut app, "dive");
-        type_command(&mut app, "cd vault-01");
+        let vault_name = app
+            .game
+            .subnet
+            .as_ref()
+            .unwrap()
+            .servers
+            .iter()
+            .find_map(|s| s.vault.as_ref().map(|_| s.name.clone()))
+            .expect("a vault server");
+        type_command(&mut app, &format!("cd {vault_name}"));
         assert_eq!(app.game.location_name(), "edge-gw");
         assert!(app.shells[&1]
             .lines
@@ -519,15 +548,19 @@ mod tests {
         let mut app = App::new(Layout::new());
         type_command(&mut app, "dive");
         type_command(&mut app, "scan");
-        type_command(&mut app, "cd db-01");
-        assert_eq!(app.game.location_name(), "db-01");
-        assert_eq!(app.shells[&1].prompt, "hacker@db-01:~$ ");
+        let child = app.game.subnet.as_ref().unwrap().servers[0].neighbours[0];
+        let name = app.game.subnet.as_ref().unwrap().servers[child]
+            .name
+            .clone();
+        type_command(&mut app, &format!("cd {name}"));
+        assert_eq!(app.game.location_name(), name);
+        assert_eq!(app.shells[&1].prompt, format!("hacker@{name}:~$ "));
         type_command(&mut app, "home");
         assert!(app.game.at_homelab());
         assert_eq!(app.shells[&1].prompt, "hacker@homelab:~$ ");
         type_command(&mut app, "dive");
         // Back where we were: discovery survived.
-        assert_eq!(app.game.location_name(), "db-01");
+        assert_eq!(app.game.location_name(), name);
     }
 
     #[test]
@@ -549,37 +582,83 @@ mod tests {
     fn typing_breach_and_drain_pays_the_wallet_and_announces_to_log() {
         let mut app = App::new(Layout::default_dashboard());
         type_command(&mut app, "dive");
-        type_command(&mut app, "scan");
-        type_command(&mut app, "cd files-01");
-        type_command(&mut app, "scan");
-        type_command(&mut app, "cd archive-01");
+        // Walk to the first vault via its parent chain, scanning as we go.
+        let (vault_name, stages, credits) = {
+            let subnet = app.game.subnet.as_ref().unwrap();
+            subnet
+                .servers
+                .iter()
+                .find_map(|s| {
+                    s.vault
+                        .as_ref()
+                        .map(|v| (s.name.clone(), v.stages_total, v.credits))
+                })
+                .expect("a vault server")
+        };
+        let parents = {
+            // Parent chain from the entry: BFS over the server graph.
+            let subnet = app.game.subnet.as_ref().unwrap();
+            let target = subnet.find_by_name(&vault_name).unwrap();
+            let mut prev: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
+            let mut queue = std::collections::VecDeque::new();
+            prev.insert(0, 0);
+            queue.push_back(0);
+            while let Some(n) = queue.pop_front() {
+                if n == target {
+                    break;
+                }
+                for &nb in &subnet.servers[n].neighbours {
+                    if let std::collections::hash_map::Entry::Vacant(e) = prev.entry(nb) {
+                        e.insert(n);
+                        queue.push_back(nb);
+                    }
+                }
+            }
+            let mut path = vec![target];
+            let mut n = target;
+            while n != 0 {
+                n = prev[&n];
+                path.push(n);
+            }
+            path.reverse();
+            path.into_iter()
+                .skip(1)
+                .map(|i| subnet.servers[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        for next in &parents {
+            type_command(&mut app, "scan");
+            type_command(&mut app, &format!("cd {next}"));
+        }
         type_command(&mut app, "vault");
         assert!(app.shells[&1]
             .lines
             .iter()
-            .any(|l| l.contains("lock 0/2")));
+            .any(|l| l.contains(&format!("lock 0/{stages}"))));
         type_command(&mut app, "drain");
         assert!(app.shells[&1]
             .lines
             .iter()
             .any(|l| l.contains("still locked")));
-        type_command(&mut app, "breach");
-        type_command(&mut app, "breach");
+        for _ in 0..stages {
+            type_command(&mut app, "breach");
+        }
         type_command(&mut app, "drain");
         assert!(app.shells[&1]
             .lines
             .iter()
-            .any(|l| l.contains("drained 150 credits")));
-        assert_eq!(app.game.credits, 150);
+            .any(|l| l.contains(&format!("drained {credits} credits"))));
+        assert_eq!(app.game.credits, credits);
         type_command(&mut app, "balance");
         assert!(app.shells[&1]
             .lines
             .iter()
-            .any(|l| l.contains("wallet: 150 credits")));
+            .any(|l| l.contains(&format!("wallet: {credits} credits"))));
         assert!(app.logs[&2]
             .lines
             .iter()
-            .any(|l| l.contains("[vault] drained 150 credits")));
+            .any(|l| l.contains(&format!("[vault] drained {credits} credits"))));
     }
 
     #[test]
@@ -611,14 +690,59 @@ mod tests {
     fn typing_scan_spam_collapses_the_dive_and_keeps_the_wallet() {
         let mut app = App::new(Layout::default_dashboard());
         type_command(&mut app, "dive");
-        type_command(&mut app, "scan");
-        type_command(&mut app, "cd files-01");
-        type_command(&mut app, "scan");
-        type_command(&mut app, "cd archive-01");
-        type_command(&mut app, "breach");
-        type_command(&mut app, "breach");
+        // Walk to the first vault and drain it, whatever the subnet is.
+        let (vault_name, stages, credits) = {
+            let subnet = app.game.subnet.as_ref().unwrap();
+            subnet
+                .servers
+                .iter()
+                .find_map(|s| {
+                    s.vault
+                        .as_ref()
+                        .map(|v| (s.name.clone(), v.stages_total, v.credits))
+                })
+                .expect("a vault server")
+        };
+        let route = {
+            let subnet = app.game.subnet.as_ref().unwrap();
+            let target = subnet.find_by_name(&vault_name).unwrap();
+            let mut prev: std::collections::HashMap<usize, usize> =
+                std::collections::HashMap::new();
+            let mut queue = std::collections::VecDeque::new();
+            prev.insert(0, 0);
+            queue.push_back(0);
+            while let Some(n) = queue.pop_front() {
+                if n == target {
+                    break;
+                }
+                for &nb in &subnet.servers[n].neighbours {
+                    if let std::collections::hash_map::Entry::Vacant(e) = prev.entry(nb) {
+                        e.insert(n);
+                        queue.push_back(nb);
+                    }
+                }
+            }
+            let mut path = vec![target];
+            let mut n = target;
+            while n != 0 {
+                n = prev[&n];
+                path.push(n);
+            }
+            path.reverse();
+            path.into_iter()
+                .skip(1)
+                .map(|i| subnet.servers[i].name.clone())
+                .collect::<Vec<_>>()
+        };
+        for next in &route {
+            type_command(&mut app, "scan");
+            type_command(&mut app, &format!("cd {next}"));
+        }
+        for _ in 0..stages {
+            type_command(&mut app, "breach");
+        }
         type_command(&mut app, "drain");
-        assert_eq!(app.game.credits, 150);
+        assert_eq!(app.game.credits, credits);
         for _ in 0..25 {
             type_command(&mut app, "scan");
             if app.game.subnet.is_none() {
@@ -627,7 +751,7 @@ mod tests {
         }
         assert!(app.game.subnet.is_none());
         assert!(app.game.parked.is_none());
-        assert_eq!(app.game.credits, 150);
+        assert_eq!(app.game.credits, credits);
         assert!(app.shells[&1]
             .lines
             .iter()
@@ -636,6 +760,26 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("[collapse]")));
+    }
+
+    #[test]
+    fn typing_dive_with_seed_replays_and_seed_reports_it() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "dive 42");
+        assert!(app.game.subnet.is_some());
+        assert_eq!(app.game.subnet.as_ref().unwrap().seed, 42);
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("(seed 42)")));
+        type_command(&mut app, "seed");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("seed 42")));
+        type_command(&mut app, "home");
+        type_command(&mut app, "dive 43");
+        assert_eq!(app.game.subnet.as_ref().unwrap().seed, 43);
     }
 
     #[test]
