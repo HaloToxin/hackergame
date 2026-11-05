@@ -15,6 +15,7 @@ use ratatui::layout::Rect;
 use crate::game::Game;
 use crate::layout::{FocusDir, Layout, PaneContent, SplitDirection};
 use crate::logpane::LogState;
+use crate::pipe::run_pipe;
 use crate::shell::ShellState;
 
 /// Fraction of the area a resize step moves (5%).
@@ -170,6 +171,31 @@ impl App {
             "trace" => (self.game.trace_status(), None),
             "balance" => (self.game.balance(), None),
             "uptime" => (self.game.uptime(Instant::now()), None),
+            "pipe" => {
+                let src = cmd["pipe".len()..].trim();
+                if src.is_empty() {
+                    (
+                        vec![
+                            "usage: pipe <program> — e.g. pipe servers | count".to_string(),
+                            "  sources: servers, vaults, wallet, trace".to_string(),
+                            "  transforms: grep, where, count, take, sort".to_string(),
+                        ],
+                        None,
+                    )
+                } else {
+                    match run_pipe(&self.game, src) {
+                        Ok(run) => {
+                            let shown: String = src.chars().take(40).collect();
+                            let log = Some(format!(
+                                "[pipe] {shown} — fuel {}, noise {}",
+                                run.fuel, run.noise
+                            ));
+                            (run.lines, log)
+                        }
+                        Err(e) => (vec![e.to_string()], None),
+                    }
+                }
+            }
             _ => {
                 if let Some(shell) = self.shells.get_mut(&shell_id) {
                     shell.execute_local(cmd);
@@ -780,6 +806,53 @@ mod tests {
         type_command(&mut app, "home");
         type_command(&mut app, "dive 43");
         assert_eq!(app.game.subnet.as_ref().unwrap().seed, 43);
+    }
+
+    #[test]
+    fn typing_pipe_runs_a_program_and_logs_fuel() {
+        let mut app = App::new(Layout::default_dashboard());
+        type_command(&mut app, "dive 42");
+        type_command(&mut app, "scan");
+        type_command(&mut app, "pipe servers | count");
+        // Seed 42: entry + 4 neighbours discovered.
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.trim() == "5"));
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("fuel")));
+        assert!(app.logs[&2]
+            .lines
+            .iter()
+            .any(|l| l.contains("[pipe]")));
+    }
+
+    #[test]
+    fn typing_pipe_with_a_typo_suggests_the_command() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "dive 42");
+        type_command(&mut app, "pipe servrs | count");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("did you mean 'servers'?")));
+    }
+
+    #[test]
+    fn typing_pipe_without_a_dive_reports_it() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "pipe servers | count");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("no dive active")));
+        type_command(&mut app, "pipe wallet");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.trim() == "0"));
     }
 
     #[test]

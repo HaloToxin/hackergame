@@ -5,6 +5,8 @@
 //! Slice 01.3: locks, Trace, collapse, vault, wallet (issues #30–#36,
 //! #39, #95, #96, #274, #276).
 //! Slice 01.4: procedural subnets (issues #27, #199).
+//! Slice 01.5: language stack — the bytecode VM and Pipe (issues #110,
+//! #111, #112, #189, #190, #193).
 
 mod app;
 mod game;
@@ -12,10 +14,12 @@ mod gen;
 mod layout;
 mod logpane;
 mod persist;
+mod pipe;
 mod rng;
 mod shell;
 mod subnet;
 mod ui;
+mod vm;
 
 use std::io;
 use std::time::Duration;
