@@ -9,7 +9,7 @@ conventional code cannot.
 This repository is the native terminal client (Rust + ratatui + crossterm).
 The game is built slice by slice; see [SLICES.md](SLICES.md) for the plan.
 
-## Status — slice 01.5: language stack
+## Status — slice 01.6: write and run scripts
 
 The client boots straight into a tiling terminal. You can split, resize,
 close, and refocus panes, choose what each pane shows, and your layout is
@@ -31,10 +31,29 @@ at every stage boundary, a type check before every call — so Pipe
 programs are easy to write and expensive to run; that is the tradeoff
 Hex will undercut in a later slice. Errors are readable and forgiving:
 unknown commands get a "did you mean …?" suggestion, and every failure
-names the problem and shows how to fix it. Running code is read-only in
-this slice — it looks at the dive, never changes it — and no Trace is
-charged for it; acting on the world by script (breach scripts, saving
-scripts, the editor) arrives with slice 01.6.
+names the problem and shows how to fix it. A program may wrap across
+lines in a script file; newlines are whitespace to the lexer.
+
+Scripts are files you write in the homelab and run inside a dive.
+`edit <name>` opens a script in the editor pane (type to write, `Ctrl-S`
+saves, `Ctrl-E` compile-checks without running). `scripts` lists what
+you've saved, `run <name>` compiles and runs one, `compile <name>`
+compiles one without running anything — compiling is safe anywhere, it
+never touches the dive or the network, so the homelab is the right place
+to build tools. Scripts live in `$HACKERGAME_SCRIPTS_DIR` if set,
+otherwise `$XDG_CONFIG_HOME/hackergame/scripts` (or
+`$HOME/.config/hackergame/scripts`). `manual` prints the starter manual:
+sources, transforms, actions, and examples.
+
+Acting on the world by script arrives in this slice: `breach` and `drain`
+are Pipe actions. An action must be the whole program — `pipe breach`,
+or a one-line script containing just `breach` — never a stage in a
+pipeline. An action script does exactly what typing the command does:
+it calls the same code, charges the same Trace (`breach` +3, `drain` +6),
+and gives the same answer when there is no lock, no vault, or no dive.
+Running code itself is never charged Trace — only the noisy thing it
+does. A script only ever sees discovered servers, the same rule the map
+follows.
 
 The dive now has stakes. Four servers hold vaults behind multi-stage locks
 (`breach` cracks one stage, `drain` empties an open vault into your wallet).
@@ -57,12 +76,13 @@ carries the current Trace level, and discovered vaults are marked `◆`.
 
 - **Working:** shell pane (local prompt plus dive commands), log pane
   (scrolling boot log, now recording dive/scan/move/breach/drain/collapse
-  events), and map pane (tree of discovered servers; undiscovered servers
-  stay hidden; vaults marked `◆`; Trace in the header).
+  events, and script runs), map pane (tree of discovered servers;
+  undiscovered servers stay hidden; vaults marked `◆`; Trace in the
+  header), and editor pane (in-game code editor with line numbers,
+  cursor, `Ctrl-S` save, `Ctrl-E` compile check).
 - **Stubs (selectable, visibly marked):** sandbox pane (Faraday cage —
-  arrives with the shard engine, milestone 02) and editor pane (in-game code
-  editor — arrives with slice 01.6). They show a "not yet built" placeholder
-  and do nothing else.
+  arrives with the shard engine, milestone 02). It shows a "not yet
+  built" placeholder and does nothing else.
 
 Every dive is a different subnet: `dive` draws a fresh seed from the
 clock, so no two dives share a map. The seed is shown by `where`, in the
@@ -132,20 +152,36 @@ Inside a focused **shell** pane, type to enter commands; `Enter` runs them,
 | `balance` | Show your wallet balance |
 | `uptime` | Estimate the time left in the dive (an estimate, not a countdown) |
 | `pipe <program>` | Run a Pipe program — e.g. `pipe servers \| grep db \| count` |
+| `edit <name>` | Open a script in the editor pane (creates it if new) |
+| `scripts` | List saved scripts |
+| `run <name>` | Compile and run a saved script |
+| `compile <name>` | Compile a script without running it |
+| `manual` | Print the starter manual for Pipe |
 
 Pipe programs are pipelines of stages joined by `|`. Sources come first
 — `servers` (discovered servers, with name/address/neighbours/vault/depth),
 `vaults` (discovered vaults, with lock state and credits), `wallet`
 (credits), `trace` (Threshold percent and band) — then transforms:
 `grep <pattern>`, `where <field> <op> <value>`, `count`, `take <n>`,
-`sort <field> [asc|desc]`. Pipe is read-only: it looks at the dive,
-never changes it. Every run reports its fuel and noise at the end; the
-VM's fuel cap stops a program that never finishes.
+`sort <field> [asc|desc]`. Two actions change the world and must stand
+alone as the whole program: `breach` (crack one lock stage, +3 Trace)
+and `drain` (empty an open vault, +6 Trace). Every run reports its fuel
+and noise at the end; the VM's fuel cap stops a program that never
+finishes.
 
 The shell prompt follows your location: `hacker@homelab:~$` at home,
 `hacker@<server>:~$` inside a subnet.
 
 Inside a focused **log** pane, `Up`/`Down` (or `j`/`k`) scroll.
+
+Inside a focused **editor** pane, type to write; `Enter` splits the line,
+`Backspace`/`Delete` edit, arrow keys (and `Home`/`End`) move the cursor,
+`Tab` inserts two spaces. `Ctrl-S` saves the script to the scripts
+directory, `Ctrl-E` compile-checks it and reports the result in the
+editor's message line. The pane title shows the filename, with ` *`
+while the buffer has unsaved changes. `Ctrl-W t` cycles the pane away
+from the editor (the buffer is kept); `edit <name>` from a shell brings
+it back.
 
 The **map** pane shows the open subnet as a tree of discovered servers —
 `●` marks where you are, `○` marks other discovered servers, `◆` marks a
@@ -165,3 +201,16 @@ The pane tree (structure, sizes, content types, focus) is saved as JSON to:
 Delete the file to start from the default layout (shell left, log right).
 A corrupt layout file is ignored with a warning and the default layout is
 used instead.
+
+## Scripts directory
+
+Scripts are saved as `<name>.pipe` files under:
+
+- `$HACKERGAME_SCRIPTS_DIR` if set, otherwise
+- `$XDG_CONFIG_HOME/hackergame/scripts`, or
+- `$HOME/.config/hackergame/scripts`
+
+Names are normalized: surrounding whitespace is trimmed, `.pipe` is
+appended if missing, and names containing `/`, `\`, or `..` are refused.
+`edit` opens an existing script or starts a new one; `run` and `compile`
+read the saved file.

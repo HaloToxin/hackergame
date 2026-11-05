@@ -14,7 +14,10 @@
 //! A program is stages joined by `|`. Each stage is a command with
 //! arguments; the output of one stage feeds the next. Sources
 //! (`servers`, `vaults`, `wallet`, `trace`) come first; transforms
-//! (`grep`, `where`, `count`, `take`, `sort`) work on lists.
+//! (`grep`, `where`, `count`, `take`, `sort`) work on lists. Actions
+//! (`breach`, `drain`, slice 01.6) act on the current server's vault
+//! and run alone — a program that acts on the world has exactly one
+//! stage, so a breach script does one thing, on purpose.
 //!
 //! The compiler deliberately emits naive bytecode (issue #193, GDD §7A):
 //! every literal gets its own constant (no pooling), every stage
@@ -49,11 +52,26 @@ const TRANSFORMS: &[(&str, Builtin)] = &[
     ("sort", Builtin::Sort),
 ];
 
+/// Actions: commands that change the world (slice 01.6). They run
+/// alone — a program with an action has exactly one stage.
+const ACTIONS: &[(&str, Builtin)] = &[
+    ("breach", Builtin::Breach),
+    ("drain", Builtin::Drain),
+];
+
+/// What a stage does: produces data, reshapes a list, or changes the
+/// world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageKind {
+    Source,
+    Transform,
+    Action,
+}
+
 /// Everything the compiler knows about one stage.
 struct StageSpec {
     builtin: Builtin,
-    /// True for sources (first stage only), false for transforms.
-    source: bool,
+    kind: StageKind,
     /// (min args, max args).
     arity: (usize, usize),
     /// One-line usage, for error hints.
@@ -62,21 +80,28 @@ struct StageSpec {
 
 fn spec(name: &str) -> Option<StageSpec> {
     Some(match name {
-        "servers" => StageSpec { builtin: Builtin::Servers, source: true, arity: (0, 0), usage: "servers" },
-        "vaults" => StageSpec { builtin: Builtin::Vaults, source: true, arity: (0, 0), usage: "vaults" },
-        "wallet" => StageSpec { builtin: Builtin::Wallet, source: true, arity: (0, 0), usage: "wallet" },
-        "trace" => StageSpec { builtin: Builtin::Trace, source: true, arity: (0, 0), usage: "trace" },
-        "grep" => StageSpec { builtin: Builtin::Grep, source: false, arity: (1, 1), usage: "grep <pattern>" },
-        "where" => StageSpec { builtin: Builtin::Where, source: false, arity: (3, 3), usage: "where <field> <op> <value> — e.g. where credits > 200" },
-        "count" => StageSpec { builtin: Builtin::Count, source: false, arity: (0, 0), usage: "count" },
-        "take" => StageSpec { builtin: Builtin::Take, source: false, arity: (1, 1), usage: "take <n>" },
-        "sort" => StageSpec { builtin: Builtin::Sort, source: false, arity: (1, 2), usage: "sort <field> [asc|desc]" },
+        "servers" => StageSpec { builtin: Builtin::Servers, kind: StageKind::Source, arity: (0, 0), usage: "servers" },
+        "vaults" => StageSpec { builtin: Builtin::Vaults, kind: StageKind::Source, arity: (0, 0), usage: "vaults" },
+        "wallet" => StageSpec { builtin: Builtin::Wallet, kind: StageKind::Source, arity: (0, 0), usage: "wallet" },
+        "trace" => StageSpec { builtin: Builtin::Trace, kind: StageKind::Source, arity: (0, 0), usage: "trace" },
+        "grep" => StageSpec { builtin: Builtin::Grep, kind: StageKind::Transform, arity: (1, 1), usage: "grep <pattern>" },
+        "where" => StageSpec { builtin: Builtin::Where, kind: StageKind::Transform, arity: (3, 3), usage: "where <field> <op> <value> — e.g. where credits > 200" },
+        "count" => StageSpec { builtin: Builtin::Count, kind: StageKind::Transform, arity: (0, 0), usage: "count" },
+        "take" => StageSpec { builtin: Builtin::Take, kind: StageKind::Transform, arity: (1, 1), usage: "take <n>" },
+        "sort" => StageSpec { builtin: Builtin::Sort, kind: StageKind::Transform, arity: (1, 2), usage: "sort <field> [asc|desc]" },
+        "breach" => StageSpec { builtin: Builtin::Breach, kind: StageKind::Action, arity: (0, 0), usage: "breach" },
+        "drain" => StageSpec { builtin: Builtin::Drain, kind: StageKind::Action, arity: (0, 0), usage: "drain" },
         _ => return None,
     })
 }
 
 fn all_command_names() -> Vec<&'static str> {
-    SOURCES.iter().map(|(n, _)| *n).chain(TRANSFORMS.iter().map(|(n, _)| *n)).collect()
+    SOURCES
+        .iter()
+        .map(|(n, _)| *n)
+        .chain(TRANSFORMS.iter().map(|(n, _)| *n))
+        .chain(ACTIONS.iter().map(|(n, _)| *n))
+        .collect()
 }
 
 /// A Pipe failure: a plain-language message, an optional hint, and an
@@ -135,7 +160,9 @@ fn lex(source: &str) -> Result<Vec<Tok>, PipeError> {
         let c = chars[i];
         let col = i + 1;
         match c {
-            ' ' | '\t' => i += 1,
+            // Newlines are whitespace too: a program may wrap across
+            // lines in a script file, and saved files end with one.
+            ' ' | '\t' | '\n' | '\r' => i += 1,
             '|' => {
                 toks.push(Tok::Pipe { col });
                 i += 1;
@@ -171,7 +198,7 @@ fn lex(source: &str) -> Result<Vec<Tok>, PipeError> {
             }
             _ => {
                 let mut j = i;
-                while j < chars.len() && !matches!(chars[j], ' ' | '\t' | '|') {
+                while j < chars.len() && !matches!(chars[j], ' ' | '\t' | '\n' | '\r' | '|') {
                     j += 1;
                 }
                 let text: String = chars[i..j].iter().collect();
@@ -342,15 +369,24 @@ fn compile(stages: &[Stage]) -> Result<Program, PipeError> {
                 stage.col,
             ));
         }
-        // Position: sources first, transforms after.
-        if si == 0 && !spec.source {
+        // Position: sources first, transforms after, actions alone.
+        // An action changes the world, so a program that acts has
+        // exactly one stage — one deliberate move per script run.
+        if spec.kind == StageKind::Action && stages.len() != 1 {
+            return Err(PipeError::at_hinted(
+                format!("'{}' acts on the world — it runs alone, not in a pipeline", stage.name),
+                format!("run '{}' by itself", stage.name),
+                stage.col,
+            ));
+        }
+        if si == 0 && spec.kind == StageKind::Transform {
             return Err(PipeError::at_hinted(
                 format!("'{}' needs a list to work on", stage.name),
                 "start with a source — try 'servers', 'vaults', 'wallet', or 'trace'",
                 stage.col,
             ));
         }
-        if si > 0 && spec.source {
+        if si > 0 && spec.kind == StageKind::Source {
             return Err(PipeError::at_hinted(
                 format!("'{}' produces data — it must be the first stage", stage.name),
                 format!("put '{}' first, then the transforms", stage.name),
@@ -360,7 +396,7 @@ fn compile(stages: &[Stage]) -> Result<Program, PipeError> {
         // Argument-specific validation, with readable complaints.
         validate_args(stage, &spec)?;
         // Emit the stage.
-        if spec.source {
+        if spec.kind == StageKind::Source || spec.kind == StageKind::Action {
             emit_call(&mut instrs, &mut consts, spec.builtin, &stage.args, 0)?;
         } else {
             // The naive stage boundary: check the input, then shove it
@@ -407,8 +443,18 @@ fn emit_call(
         instrs.push(Op::Check { reg, kind });
         arg_regs.push(reg);
     }
-    // Sources take no input list: drop the r0 placeholder.
-    if args.is_empty() && matches!(builtin, Builtin::Servers | Builtin::Vaults | Builtin::Wallet | Builtin::Trace) {
+    // Sources and actions take no input list: drop the r0 placeholder.
+    if args.is_empty()
+        && matches!(
+            builtin,
+            Builtin::Servers
+                | Builtin::Vaults
+                | Builtin::Wallet
+                | Builtin::Trace
+                | Builtin::Breach
+                | Builtin::Drain
+        )
+    {
         arg_regs.clear();
     }
     instrs.push(Op::Call { dst: 0, builtin, args: arg_regs });
@@ -450,8 +496,12 @@ fn validate_args(stage: &Stage, spec: &StageSpec) -> Result<(), PipeError> {
 
 /// The game data a Pipe program can see: a read-only snapshot taken
 /// when the program runs. Only discovered servers are visible — the
-/// map's rule, applied to code as well.
-struct PipeHost {
+/// map's rule, applied to code as well. The host also holds the live
+/// game (slice 01.6) so the action builtins (`breach`, `drain`) can
+/// act on the world through the same `Game` methods the shell
+/// commands use — same rules, same Trace costs.
+struct PipeHost<'a> {
+    game: &'a mut Game,
     servers: Vec<Value>,
     vaults: Vec<Value>,
     credits: u64,
@@ -459,8 +509,8 @@ struct PipeHost {
     parked: bool,
 }
 
-impl PipeHost {
-    fn from_game(game: &Game) -> Self {
+impl<'a> PipeHost<'a> {
+    fn from_game(game: &'a mut Game) -> Self {
         let mut servers = Vec::new();
         let mut vaults = Vec::new();
         let mut trace = None;
@@ -508,6 +558,7 @@ impl PipeHost {
             credits: game.credits,
             trace,
             parked: game.parked.is_some(),
+            game,
         }
     }
 
@@ -520,7 +571,7 @@ impl PipeHost {
     }
 }
 
-impl crate::vm::Host for PipeHost {
+impl crate::vm::Host for PipeHost<'_> {
     fn call(&mut self, builtin: Builtin, args: &[Value]) -> Result<Value, String> {
         match builtin {
             Builtin::Servers => {
@@ -543,6 +594,20 @@ impl crate::vm::Host for PipeHost {
                 ])),
                 None => Err(self.no_dive()),
             },
+            // Actions (slice 01.6): the same Game methods the shell
+            // commands call, so a scripted breach charges the same
+            // Trace (+3) and a scripted drain pays the same wallet
+            // (+6 Trace) as typing them by hand. The result is the
+            // game's own message lines — including "no lock here" or
+            // "dive first", which are answers, not errors.
+            Builtin::Breach => {
+                let lines = self.game.breach();
+                Ok(Value::List(lines.into_iter().map(Value::Str).collect()))
+            }
+            Builtin::Drain => {
+                let lines = self.game.drain();
+                Ok(Value::List(lines.into_iter().map(Value::Str).collect()))
+            }
             Builtin::Grep => {
                 let list = expect_list(args.first())?;
                 let pattern = expect_str(args.get(1), "grep", "a pattern")?;
@@ -689,9 +754,11 @@ pub struct PipeRun {
 }
 
 /// Compile and run one Pipe program against the current game state.
-/// Read-only: a program can look at the dive, never change it — acting
-/// on the world (breach scripts) is slice 01.6.
-pub fn run_pipe(game: &Game, source: &str) -> Result<PipeRun, PipeError> {
+/// Read-only stages can only look at the dive; the action stages
+/// (`breach`, `drain`, slice 01.6) act on it through the same Game
+/// methods the shell commands use — same rules, same Trace costs.
+/// Running code itself is never charged Trace (slice 01.5).
+pub fn run_pipe(game: &mut Game, source: &str) -> Result<PipeRun, PipeError> {
     let toks = lex(source)?;
     let stages = parse(&toks)?;
     let program = compile(&stages)?;
@@ -719,8 +786,8 @@ pub fn run_pipe(game: &Game, source: &str) -> Result<PipeRun, PipeError> {
     }
 }
 
-/// The compiled program for a source, for tests and later slices.
-#[cfg(test)]
+/// Compile a Pipe program without running it, for the editor's
+/// compile check, the `compile` command, and tests.
 pub fn compile_source(source: &str) -> Result<Program, PipeError> {
     let toks = lex(source)?;
     let stages = parse(&toks)?;
@@ -739,8 +806,19 @@ mod tests {
         game
     }
 
-    fn run_ok(game: &Game, source: &str) -> PipeRun {
+    fn run_ok(game: &mut Game, source: &str) -> PipeRun {
         run_pipe(game, source).unwrap_or_else(|e| panic!("'{source}' should run: {e}"))
+    }
+
+    #[test]
+    fn trailing_newline_and_wrapped_lines_lex() {
+        // Saved scripts end with a newline; a long program may wrap.
+        assert!(compile_source("servers | count\n").is_ok());
+        assert!(compile_source("servers |\n  count\n").is_ok());
+        // And a run from a saved file's trailing newline works too.
+        let mut game = Game::new();
+        let out = run_ok(&mut game, "wallet\n");
+        assert_eq!(out.lines[0], "0"); // wallet starts empty
     }
 
     #[test]
@@ -844,8 +922,8 @@ mod tests {
 
     #[test]
     fn servers_count_matches_the_generated_subnet() {
-        let game = game_with_dive(42);
-        let out = run_ok(&game, "servers | count");
+        let mut game = game_with_dive(42);
+        let out = run_ok(&mut game, "servers | count");
         // Seed 42: 92 servers, all discovered? No — only the entry is
         // discovered before any scan. So the count is 1.
         assert!(out.lines.iter().any(|l| l.trim() == "1"), "lines: {:?}", out.lines);
@@ -855,7 +933,7 @@ mod tests {
     fn scan_then_servers_count_grows() {
         let mut game = game_with_dive(42);
         game.scan();
-        let out = run_ok(&game, "servers | count");
+        let out = run_ok(&mut game, "servers | count");
         // Entry + its 4 neighbours (seed 42).
         assert!(out.lines.iter().any(|l| l.trim() == "5"), "lines: {:?}", out.lines);
     }
@@ -879,10 +957,10 @@ mod tests {
                 break;
             }
         }
-        let out = run_ok(&game, "vaults | where credits > 200 | count");
+        let out = run_ok(&mut game, "vaults | where credits > 200 | count");
         // Vaults: 500, 300, 250, 150 — three above 200.
         assert!(out.lines.iter().any(|l| l.trim() == "3"), "lines: {:?}", out.lines);
-        let out = run_ok(&game, "vaults | count");
+        let out = run_ok(&mut game, "vaults | count");
         assert!(out.lines.iter().any(|l| l.trim() == "4"), "lines: {:?}", out.lines);
     }
 
@@ -892,13 +970,13 @@ mod tests {
         game.scan();
         // Seed 42's entry neighbours: archive-01, mail-01, dns-01,
         // monitor-02. None of them is a db server.
-        let out = run_ok(&game, "servers | grep mail");
+        let out = run_ok(&mut game, "servers | grep mail");
         assert!(
             out.lines.iter().any(|l| l.contains("mail-01")),
             "lines: {:?}",
             out.lines
         );
-        let out = run_ok(&game, "servers | grep db");
+        let out = run_ok(&mut game, "servers | grep db");
         assert!(
             out.lines.iter().any(|l| l.contains("(no matches)")),
             "lines: {:?}",
@@ -908,35 +986,35 @@ mod tests {
 
     #[test]
     fn wallet_and_trace_report_state() {
-        let game = game_with_dive(42);
-        let out = run_ok(&game, "wallet");
+        let mut game = game_with_dive(42);
+        let out = run_ok(&mut game, "wallet");
         assert!(out.lines.iter().any(|l| l.trim() == "0"));
-        let out = run_ok(&game, "trace");
+        let out = run_ok(&mut game, "trace");
         assert!(out.lines.iter().any(|l| l.contains("percent: 0")));
         assert!(out.lines.iter().any(|l| l.contains("band: quiet")));
     }
 
     #[test]
     fn sources_need_a_dive() {
-        let game = Game::new();
-        let err = run_pipe(&game, "servers | count").unwrap_err();
+        let mut game = Game::new();
+        let err = run_pipe(&mut game, "servers | count").unwrap_err();
         assert!(err.message.contains("no dive active"));
         // Wallet works at the homelab.
-        let out = run_ok(&game, "wallet");
+        let out = run_ok(&mut game, "wallet");
         assert!(out.lines.iter().any(|l| l.trim() == "0"));
     }
 
     #[test]
     fn count_after_a_scalar_fails_readably() {
-        let game = game_with_dive(42);
-        let err = run_pipe(&game, "wallet | count").unwrap_err();
+        let mut game = game_with_dive(42);
+        let err = run_pipe(&mut game, "wallet | count").unwrap_err();
         assert!(err.message.contains("expected a list, got a number"));
     }
 
     #[test]
     fn where_with_an_unknown_field_names_the_available_fields() {
-        let game = game_with_dive(42);
-        let err = run_pipe(&game, "servers | where nosuch == 1").unwrap_err();
+        let mut game = game_with_dive(42);
+        let err = run_pipe(&mut game, "servers | where nosuch == 1").unwrap_err();
         assert!(err.message.contains("no rows have a field called 'nosuch'"));
         assert!(err.message.contains("available fields:"));
     }
@@ -947,7 +1025,7 @@ mod tests {
         // vaults list is empty — filtering it is fine, not an error.
         let mut game = game_with_dive(42);
         game.scan();
-        let out = run_ok(&game, "vaults | where credits > 200 | count");
+        let out = run_ok(&mut game, "vaults | where credits > 200 | count");
         assert!(out.lines.iter().any(|l| l.trim() == "0"), "lines: {:?}", out.lines);
     }
 
@@ -955,8 +1033,8 @@ mod tests {
     fn same_program_twice_is_identical() {
         let mut game = game_with_dive(42);
         game.scan();
-        let first = run_ok(&game, "servers | grep db | count");
-        let second = run_ok(&game, "servers | grep db | count");
+        let first = run_ok(&mut game, "servers | grep db | count");
+        let second = run_ok(&mut game, "servers | grep db | count");
         assert_eq!(first, second);
     }
 
@@ -976,7 +1054,7 @@ mod tests {
                 break;
             }
         }
-        let out = run_ok(&game, "vaults | sort credits desc");
+        let out = run_ok(&mut game, "vaults | sort credits desc");
         let credits: Vec<i64> = out
             .lines
             .iter()
@@ -985,5 +1063,181 @@ mod tests {
             })
             .collect();
         assert_eq!(credits, vec![500, 300, 250, 150], "lines: {:?}", out.lines);
+    }
+
+    // --- Slice 01.6: breach/drain actions ---
+
+    /// BFS route (server names) from the current server to `target`.
+    fn route_to(game: &Game, target: &str) -> Vec<String> {
+        let subnet = game.subnet.as_ref().unwrap();
+        let target_idx = subnet.find_by_name(target).expect("target exists");
+        let start = subnet.current;
+        let mut prev: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        prev.insert(start, start);
+        queue.push_back(start);
+        while let Some(n) = queue.pop_front() {
+            if n == target_idx {
+                break;
+            }
+            for &nb in &subnet.servers[n].neighbours {
+                if let std::collections::hash_map::Entry::Vacant(e) = prev.entry(nb) {
+                    e.insert(n);
+                    queue.push_back(nb);
+                }
+            }
+        }
+        let mut path = vec![target_idx];
+        let mut n = target_idx;
+        while n != start {
+            n = prev[&n];
+            path.push(n);
+        }
+        path.reverse();
+        path.into_iter()
+            .skip(1)
+            .map(|i| subnet.servers[i].name.clone())
+            .collect()
+    }
+
+    /// Walk a route the way a player would: scan only where the next
+    /// hop is still undiscovered, then move.
+    fn walk_route(game: &mut Game, route: &[String]) {
+        for next in route {
+            let idx = game.subnet.as_ref().unwrap().find_by_name(next).unwrap();
+            if !game.subnet.as_ref().unwrap().discovered.contains(&idx) {
+                game.scan();
+            }
+            game.move_to(next);
+        }
+    }
+
+    /// Stand on the first vault server and return (name, stages, credits).
+    fn stand_on_first_vault(game: &mut Game) -> (String, u8, u64) {
+        let (name, stages, credits) = game
+            .subnet
+            .as_ref()
+            .unwrap()
+            .servers
+            .iter()
+            .find_map(|s| s.vault.as_ref().map(|v| (s.name.clone(), v.stages_total, v.credits)))
+            .expect("a vault server");
+        let route = route_to(game, &name);
+        walk_route(game, &route);
+        (name, stages, credits)
+    }
+
+    #[test]
+    fn breach_script_cracks_a_stage_and_charges_trace() {
+        let mut game = game_with_dive(42);
+        let (_, stages, _) = stand_on_first_vault(&mut game);
+        let trace_before = game.subnet.as_ref().unwrap().trace;
+        let out = run_ok(&mut game, "breach");
+        assert!(
+            out.lines.iter().any(|l| l.contains("stage")),
+            "lines: {:?}",
+            out.lines
+        );
+        assert_eq!(
+            game.subnet.as_ref().unwrap().trace,
+            trace_before + crate::subnet::TRACE_BREACH
+        );
+        let cracked = game
+            .subnet
+            .as_ref()
+            .unwrap()
+            .current_server()
+            .vault
+            .as_ref()
+            .unwrap()
+            .stages_cracked;
+        assert_eq!(cracked, 1);
+        assert!(stages >= 1);
+    }
+
+    #[test]
+    fn breach_then_drain_script_pays_the_wallet() {
+        let mut game = game_with_dive(42);
+        let (_, stages, credits) = stand_on_first_vault(&mut game);
+        for _ in 0..stages {
+            let out = run_ok(&mut game, "breach");
+            assert!(out.lines.iter().any(|l| l.contains("cracked") || l.contains("lock open")));
+        }
+        let trace_before = game.subnet.as_ref().unwrap().trace;
+        let out = run_ok(&mut game, "drain");
+        assert!(
+            out.lines.iter().any(|l| l.contains(&format!("drained {credits} credits"))),
+            "lines: {:?}",
+            out.lines
+        );
+        assert_eq!(game.credits, credits);
+        assert_eq!(
+            game.subnet.as_ref().unwrap().trace,
+            trace_before + crate::subnet::TRACE_DRAIN
+        );
+        // And again: already drained is an answer, not an error.
+        let out = run_ok(&mut game, "drain");
+        assert!(out.lines.iter().any(|l| l.contains("already drained")));
+        let out = run_ok(&mut game, "breach");
+        assert!(out.lines.iter().any(|l| l.contains("already drained")));
+    }
+
+    #[test]
+    fn drain_locked_vault_answers_not_errors() {
+        let mut game = game_with_dive(42);
+        stand_on_first_vault(&mut game);
+        let out = run_ok(&mut game, "drain");
+        assert!(out.lines.iter().any(|l| l.contains("still locked")));
+        assert_eq!(game.credits, 0);
+    }
+
+    #[test]
+    fn breach_with_no_vault_answers_not_errors() {
+        let mut game = game_with_dive(42);
+        // The entry gateway never holds a vault.
+        let out = run_ok(&mut game, "breach");
+        assert!(out.lines.iter().any(|l| l.contains("no lock")));
+        let out = run_ok(&mut game, "drain");
+        assert!(out.lines.iter().any(|l| l.contains("no vault")));
+    }
+
+    #[test]
+    fn breach_without_a_dive_answers_not_errors() {
+        let mut game = Game::new();
+        let out = run_ok(&mut game, "breach");
+        assert!(out.lines.iter().any(|l| l.contains("homelab")));
+        let out = run_ok(&mut game, "drain");
+        assert!(out.lines.iter().any(|l| l.contains("homelab")));
+    }
+
+    #[test]
+    fn action_in_a_pipeline_is_refused() {
+        let err = compile_source("servers | breach").unwrap_err();
+        assert!(err.message.contains("runs alone"));
+        let err = compile_source("breach | count").unwrap_err();
+        assert!(err.message.contains("runs alone"));
+        let err = compile_source("vaults | drain").unwrap_err();
+        assert!(err.message.contains("runs alone"));
+    }
+
+    #[test]
+    fn scripted_breach_to_100_trace_collapses_on_tick() {
+        let mut game = game_with_dive(42);
+        let (_, stages, credits) = stand_on_first_vault(&mut game);
+        // Crack all but the last stage by hand so one scripted breach
+        // is the loud move that ends the dive.
+        for _ in 0..stages - 1 {
+            game.breach();
+        }
+        // Park Trace at 97: one scripted breach (+3) hits exactly 100.
+        game.subnet.as_mut().unwrap().trace = 97;
+        let out = run_ok(&mut game, "breach");
+        assert!(out.lines.iter().any(|l| l.contains("lock open")));
+        assert_eq!(game.subnet.as_ref().unwrap().trace, 100);
+        let _ = credits;
+        let lines = game.tick(std::time::Instant::now());
+        assert!(game.subnet.is_none());
+        assert!(lines.iter().any(|l| l.contains("COLLAPSE")));
+        assert!(lines.iter().any(|l| l.contains("Trace hit 100%")));
     }
 }

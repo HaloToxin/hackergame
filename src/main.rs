@@ -7,15 +7,21 @@
 //! Slice 01.4: procedural subnets (issues #27, #199).
 //! Slice 01.5: language stack — the bytecode VM and Pipe (issues #110,
 //! #111, #112, #189, #190, #193).
+//! Slice 01.6: write and run scripts — the editor, saved scripts,
+//! breach scripts, the starter manual (issues #22, #68, #69, #70,
+//! #104, #105, #106, #109).
 
 mod app;
+mod editor;
 mod game;
 mod gen;
 mod layout;
 mod logpane;
+mod manual;
 mod persist;
 mod pipe;
 mod rng;
+mod scripts;
 mod shell;
 mod subnet;
 mod ui;

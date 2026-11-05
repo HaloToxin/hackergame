@@ -7,11 +7,13 @@
 //! horizontally, `+`/`-` resize vertically, `q` quit.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
+use crate::editor::EditorState;
 use crate::game::Game;
 use crate::layout::{FocusDir, Layout, PaneContent, SplitDirection};
 use crate::logpane::LogState;
@@ -25,6 +27,10 @@ pub struct App {
     pub layout: Layout,
     pub shells: HashMap<u32, ShellState>,
     pub logs: HashMap<u32, LogState>,
+    /// One editor state per editor pane (slice 01.6).
+    pub editors: HashMap<u32, EditorState>,
+    /// Where scripts are saved (slice 01.6; overridable in tests).
+    pub scripts_dir: PathBuf,
     /// Dive session: routing keys, the open subnet, and where the player
     /// is (homelab until they `dive`). Slice 01.2.
     pub game: Game,
@@ -42,6 +48,8 @@ impl App {
             layout,
             shells: HashMap::new(),
             logs: HashMap::new(),
+            editors: HashMap::new(),
+            scripts_dir: crate::scripts::scripts_dir(),
             game: Game::new(),
             prefix_pending: false,
             should_quit: false,
@@ -66,6 +74,7 @@ impl App {
         let leaves = self.layout.leaves();
         self.shells.retain(|id, _| leaves.contains(id));
         self.logs.retain(|id, _| leaves.contains(id));
+        self.editors.retain(|id, _| leaves.contains(id));
         for id in leaves {
             match self.layout.pane_content(id) {
                 Some(PaneContent::Shell) => {
@@ -73,6 +82,9 @@ impl App {
                 }
                 Some(PaneContent::Log) => {
                     self.logs.entry(id).or_insert_with(LogState::new);
+                }
+                Some(PaneContent::Editor) => {
+                    self.editors.entry(id).or_default();
                 }
                 _ => {}
             }
@@ -179,11 +191,12 @@ impl App {
                             "usage: pipe <program> — e.g. pipe servers | count".to_string(),
                             "  sources: servers, vaults, wallet, trace".to_string(),
                             "  transforms: grep, where, count, take, sort".to_string(),
+                            "  actions (alone): breach, drain".to_string(),
                         ],
                         None,
                     )
                 } else {
-                    match run_pipe(&self.game, src) {
+                    match run_pipe(&mut self.game, src) {
                         Ok(run) => {
                             let shown: String = src.chars().take(40).collect();
                             let log = Some(format!(
@@ -196,6 +209,102 @@ impl App {
                     }
                 }
             }
+            // --- Slice 01.6: scripts ---
+            "edit" => {
+                let out = match args.first() {
+                    None => vec!["usage: edit <name> — e.g. edit recon".to_string()],
+                    Some(raw) => match crate::scripts::normalize_name(raw) {
+                        Err(e) => vec![e],
+                        Ok(name) => {
+                            // Load first (owned result), then switch the pane.
+                            let existing =
+                                crate::scripts::load_script(&self.scripts_dir, &name).ok();
+                            self.layout.set_focused_content(PaneContent::Editor);
+                            self.sync_states();
+                            if let Some(ed) = self.editors.get_mut(&shell_id) {
+                                match existing {
+                                    Some(text) => *ed = EditorState::load(&name, &text),
+                                    None => {
+                                        *ed = EditorState::new();
+                                        ed.filename = Some(name.clone());
+                                    }
+                                }
+                            }
+                            vec![format!(
+                                "opened {name} in the editor — type to write, Ctrl-S saves"
+                            )]
+                        }
+                    },
+                };
+                (out, None)
+            }
+            "scripts" => {
+                let listed = crate::scripts::list_scripts(&self.scripts_dir);
+                let lines = if listed.is_empty() {
+                    vec!["no scripts saved yet — 'edit <name>' to write one".to_string()]
+                } else {
+                    let mut lines = vec!["scripts in the homelab:".to_string()];
+                    for (name, n) in listed {
+                        lines.push(format!(
+                            "  {name} — {n} line{}",
+                            if n == 1 { "" } else { "s" }
+                        ));
+                    }
+                    lines
+                };
+                (lines, None)
+            }
+            "run" => match args.first() {
+                None => (
+                    vec!["usage: run <name> — e.g. run recon".to_string()],
+                    None,
+                ),
+                Some(raw) => match crate::scripts::load_script(&self.scripts_dir, raw) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                        vec![format!(
+                            "no script named {raw} — 'scripts' lists what you have"
+                        )],
+                        None,
+                    ),
+                    Err(e) => (vec![format!("could not read {raw}: {e}")], None),
+                    Ok(source) => match run_pipe(&mut self.game, &source) {
+                        Ok(run) => {
+                            let log = Some(format!(
+                                "[script] ran {raw} — fuel {}, noise {}",
+                                run.fuel, run.noise
+                            ));
+                            (run.lines, log)
+                        }
+                        Err(e) => (vec![e.to_string()], None),
+                    },
+                },
+            },
+            "compile" => match args.first() {
+                None => (
+                    vec!["usage: compile <name> — checks a script without running it".to_string()],
+                    None,
+                ),
+                Some(raw) => match crate::scripts::load_script(&self.scripts_dir, raw) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+                        vec![format!(
+                            "no script named {raw} — 'scripts' lists what you have"
+                        )],
+                        None,
+                    ),
+                    Err(e) => (vec![format!("could not read {raw}: {e}")], None),
+                    Ok(source) => match crate::pipe::compile_source(&source) {
+                        Ok(program) => (
+                            vec![format!(
+                                "{raw} compiles clean — {} instructions",
+                                program.instrs.len()
+                            )],
+                            None,
+                        ),
+                        Err(e) => (vec![e.to_string()], None),
+                    },
+                },
+            },
+            "manual" => (crate::manual::manual_lines(), None),
             _ => {
                 if let Some(shell) = self.shells.get_mut(&shell_id) {
                     shell.execute_local(cmd);
@@ -225,6 +334,39 @@ impl App {
         self.sync_prompt();
     }
 
+    /// Compile-check the focused editor pane, if the focus is on one.
+    /// The result lands in the editor's message line.
+    fn compile_check_focused_editor(&mut self) {
+        if self.layout.focused_content() != Some(PaneContent::Editor) {
+            return;
+        }
+        let id = self.layout.focused;
+        if let Some(ed) = self.editors.get_mut(&id) {
+            let _ = ed.compile_check();
+        }
+    }
+
+    /// Save the focused editor pane, if the focus is on one.
+    /// Reports the outcome on the status bar.
+    fn save_focused_editor(&mut self) {
+        if self.layout.focused_content() != Some(PaneContent::Editor) {
+            return;
+        }
+        let id = self.layout.focused;
+        let dir = self.scripts_dir.clone();
+        if let Some(ed) = self.editors.get_mut(&id) {
+            match ed.save(&dir) {
+                Ok(_) => {
+                    self.status = format!(
+                        "saved {}",
+                        ed.filename.clone().unwrap_or_default()
+                    );
+                }
+                Err(e) => self.status = e,
+            }
+        }
+    }
+
     fn focused_height(&self) -> usize {
         self.layout
             .leaf_rects(self.main_area)
@@ -245,6 +387,16 @@ impl App {
                 KeyCode::Char('w') => {
                     self.prefix_pending = true;
                     self.status = "Ctrl-W …".to_string();
+                    return;
+                }
+                // Ctrl-S saves the focused editor pane (slice 01.6).
+                // Ctrl-E compile-checks it. Anywhere else they do nothing.
+                KeyCode::Char('s') => {
+                    self.save_focused_editor();
+                    return;
+                }
+                KeyCode::Char('e') => {
+                    self.compile_check_focused_editor();
                     return;
                 }
                 _ => {}
@@ -382,7 +534,35 @@ impl App {
                     _ => {}
                 }
             }
-            // Sandbox and Editor are stubs in this slice: no keys yet.
+            Some(PaneContent::Editor) => {
+                let height = self.focused_height();
+                let Some(ed) = self.editors.get_mut(&focused) else {
+                    return;
+                };
+                match key.code {
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        ed.insert_char(c);
+                    }
+                    KeyCode::Tab => ed.insert_tab(),
+                    KeyCode::Backspace => ed.backspace(),
+                    KeyCode::Delete => ed.delete_char(),
+                    KeyCode::Enter => ed.newline(),
+                    KeyCode::Up => ed.move_up(),
+                    KeyCode::Down => ed.move_down(),
+                    KeyCode::Left => ed.move_left(),
+                    KeyCode::Right => ed.move_right(),
+                    KeyCode::Home => ed.move_home(),
+                    KeyCode::End => ed.move_end(),
+                    _ => {}
+                }
+                // Keep the cursor on screen; the last row is the
+                // message/hint line.
+                ed.ensure_cursor_visible(height.saturating_sub(1).max(1));
+            }
+            // Sandbox is still a stub: no keys yet.
             _ => {}
         }
     }

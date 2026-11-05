@@ -9,9 +9,9 @@
 use ratatui::layout::Rect;
 use serde::{Deserialize, Serialize};
 
-/// What a pane shows. [`PaneContent::Shell`], [`PaneContent::Log`], and
-/// [`PaneContent::Map`] work; Sandbox and Editor are selectable stubs until
-/// their slices arrive (see `README.md`).
+/// What a pane shows. [`PaneContent::Shell`], [`PaneContent::Log`],
+/// [`PaneContent::Map`], and [`PaneContent::Editor`] work; Sandbox is
+/// a selectable stub until its slice arrives (see `README.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaneContent {
     Shell,
@@ -48,7 +48,7 @@ impl PaneContent {
     pub fn is_implemented(self) -> bool {
         matches!(
             self,
-            PaneContent::Shell | PaneContent::Log | PaneContent::Map
+            PaneContent::Shell | PaneContent::Log | PaneContent::Map | PaneContent::Editor
         )
     }
 }
@@ -180,6 +180,14 @@ impl Layout {
     pub fn cycle_focused_content(&mut self) {
         if let Some(pane) = find_pane_mut(&mut self.root, self.focused) {
             pane.content = pane.content.next();
+        }
+    }
+
+    /// Set the focused pane's content type directly (slice 01.6:
+    /// `edit <name>` opens the focused pane as an editor).
+    pub fn set_focused_content(&mut self, content: PaneContent) {
+        if let Some(pane) = find_pane_mut(&mut self.root, self.focused) {
+            pane.content = content;
         }
     }
 

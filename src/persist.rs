@@ -21,6 +21,19 @@ struct SavedLayout {
     layout: Layout,
 }
 
+/// The base config directory: `$XDG_CONFIG_HOME`, else
+/// `$HOME/.config`, else a relative `.config`. Shared by the layout
+/// file and the scripts directory.
+pub fn config_base() -> PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::var("HOME")
+                .map(|home| PathBuf::from(home).join(".config"))
+                .unwrap_or_else(|_| PathBuf::from(".config"))
+        })
+}
+
 /// Where the layout file lives.
 pub fn layout_path() -> PathBuf {
     if let Ok(path) = std::env::var("HACKERGAME_LAYOUT_FILE") {
@@ -28,14 +41,7 @@ pub fn layout_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("HOME")
-                .map(|home| PathBuf::from(home).join(".config"))
-                .unwrap_or_else(|_| PathBuf::from(".config"))
-        });
-    base.join("hackergame").join("layout.json")
+    config_base().join("hackergame").join("layout.json")
 }
 
 /// Save `layout` to the default location, creating parent directories.

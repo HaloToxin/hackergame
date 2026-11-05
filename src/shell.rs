@@ -80,6 +80,11 @@ impl ShellState {
                 self.lines.push("  balance         show your wallet balance".to_string());
                 self.lines.push("  uptime          estimate the time left in the dive".to_string());
                 self.lines.push("  pipe <program>  run a Pipe program — e.g. pipe servers | count".to_string());
+                self.lines.push("  edit <name>     open a script in the editor (Ctrl-S saves)".to_string());
+                self.lines.push("  scripts         list saved scripts".to_string());
+                self.lines.push("  run <name>      compile and run a saved script".to_string());
+                self.lines.push("  compile <name>  compile a script without running it".to_string());
+                self.lines.push("  manual          the starter manual for Pipe".to_string());
                 self.lines.push(
                     "  (cycle a pane to 'map' with Ctrl-W t to see the subnet)".to_string(),
                 );
