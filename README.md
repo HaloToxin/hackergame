@@ -9,7 +9,7 @@ conventional code cannot.
 This repository is the native terminal client (Rust + ratatui + crossterm).
 The game is built slice by slice; see [SLICES.md](SLICES.md) for the plan.
 
-## Status — slice 01.4: procedural subnets
+## Status — slice 01.5: language stack
 
 The client boots straight into a tiling terminal. You can split, resize,
 close, and refocus panes, choose what each pane shows, and your layout is
@@ -18,6 +18,23 @@ low-tier routing key (`DF-LOW-7F3A`); `dive` opens a procedurally generated
 subnet of 15 to 100 servers, `scan` discovers adjacent servers, `cd` moves
 between them, and the map pane shows what you've found. Local-only: no
 server, no networking yet.
+
+Pipe is available from the start. It is a one-line pipeline language run
+from the shell — `pipe servers | grep db | count` — over the game world:
+sources (`servers`, `vaults`, `wallet`, `trace`) feed transforms (`grep`,
+`where`, `count`, `take`, `sort`). Every program compiles to bytecode
+for a single deterministic register-based VM (16 registers, fixed fuel
+cost and noise weight per instruction, a fuel cap instead of a hang), and
+the same program always returns the same result, fuel, and noise. The
+compiler is deliberately naive — no constant pooling, a stack round-trip
+at every stage boundary, a type check before every call — so Pipe
+programs are easy to write and expensive to run; that is the tradeoff
+Hex will undercut in a later slice. Errors are readable and forgiving:
+unknown commands get a "did you mean …?" suggestion, and every failure
+names the problem and shows how to fix it. Running code is read-only in
+this slice — it looks at the dive, never changes it — and no Trace is
+charged for it; acting on the world by script (breach scripts, saving
+scripts, the editor) arrives with slice 01.6.
 
 The dive now has stakes. Four servers hold vaults behind multi-stage locks
 (`breach` cracks one stage, `drain` empties an open vault into your wallet).
@@ -114,6 +131,16 @@ Inside a focused **shell** pane, type to enter commands; `Enter` runs them,
 | `trace` | Show the subnet's global Trace Threshold |
 | `balance` | Show your wallet balance |
 | `uptime` | Estimate the time left in the dive (an estimate, not a countdown) |
+| `pipe <program>` | Run a Pipe program — e.g. `pipe servers \| grep db \| count` |
+
+Pipe programs are pipelines of stages joined by `|`. Sources come first
+— `servers` (discovered servers, with name/address/neighbours/vault/depth),
+`vaults` (discovered vaults, with lock state and credits), `wallet`
+(credits), `trace` (Threshold percent and band) — then transforms:
+`grep <pattern>`, `where <field> <op> <value>`, `count`, `take <n>`,
+`sort <field> [asc|desc]`. Pipe is read-only: it looks at the dive,
+never changes it. Every run reports its fuel and noise at the end; the
+VM's fuel cap stops a program that never finishes.
 
 The shell prompt follows your location: `hacker@homelab:~$` at home,
 `hacker@<server>:~$` inside a subnet.

@@ -79,6 +79,7 @@ impl ShellState {
                 self.lines.push("  trace           show the subnet's Trace Threshold".to_string());
                 self.lines.push("  balance         show your wallet balance".to_string());
                 self.lines.push("  uptime          estimate the time left in the dive".to_string());
+                self.lines.push("  pipe <program>  run a Pipe program — e.g. pipe servers | count".to_string());
                 self.lines.push(
                     "  (cycle a pane to 'map' with Ctrl-W t to see the subnet)".to_string(),
                 );
