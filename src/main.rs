@@ -1,12 +1,15 @@
 //! hackergame client — boots straight into a tiling terminal, no menus.
 //!
 //! Slice 01.1: boot and panes (issues #1, #2, #3, #5, #6, #7).
+//! Slice 01.2: enter the subnet (issues #12, #24, #25, #28, #29, #278).
 
 mod app;
+mod game;
 mod layout;
 mod logpane;
 mod persist;
 mod shell;
+mod subnet;
 mod ui;
 
 use std::io;

@@ -11,6 +11,9 @@ pub struct ShellState {
     pub lines: Vec<String>,
     /// Current input line (not yet submitted).
     pub input: String,
+    /// Prompt shown before the input line; the app keeps this in sync
+    /// with the player's location (homelab vs. a subnet server).
+    pub prompt: String,
 }
 
 pub const PROMPT: &str = "hacker@homelab:~$ ";
@@ -20,6 +23,7 @@ impl ShellState {
         ShellState {
             lines: vec!["hackergame shell — type 'help' for commands.".to_string()],
             input: String::new(),
+            prompt: PROMPT.to_string(),
         }
     }
 
@@ -31,18 +35,24 @@ impl ShellState {
         self.input.pop();
     }
 
-    /// Run the current input line: echo it, execute it, clear it.
-    pub fn submit(&mut self) {
+    /// Run the current input line: echo it and clear it. Returns the
+    /// trimmed command (None when the line was blank) so the app can route
+    /// dive commands; local built-ins run through [`ShellState::execute_local`].
+    pub fn submit(&mut self) -> Option<String> {
         let line = std::mem::take(&mut self.input);
-        self.lines.push(format!("{PROMPT}{line}"));
-        let trimmed = line.trim();
+        self.lines.push(format!("{}{line}", self.prompt));
+        let trimmed = line.trim().to_string();
         if trimmed.is_empty() {
-            return;
+            None
+        } else {
+            Some(trimmed)
         }
-        self.execute(trimmed);
     }
 
-    fn execute(&mut self, cmd: &str) {
+    /// Run a local built-in command (help/echo/clear). Dive commands
+    /// (`dive`, `scan`, `cd`, `home`, `keys`, `where`) are handled by the
+    /// app, which owns the game state.
+    pub fn execute_local(&mut self, cmd: &str) {
         let mut parts = cmd.split_whitespace();
         let Some(head) = parts.next() else {
             return;
@@ -55,9 +65,14 @@ impl ShellState {
                     .push("  echo <text>    print text back".to_string());
                 self.lines
                     .push("  clear           clear the screen".to_string());
+                self.lines.push("  dive [key]      open a subnet with a routing key".to_string());
+                self.lines.push("  scan            discover servers adjacent to this one".to_string());
+                self.lines.push("  cd <server>     move to a discovered adjacent server".to_string());
+                self.lines.push("  home            jack out to the homelab".to_string());
+                self.lines.push("  keys            list routing keys held".to_string());
+                self.lines.push("  where           show where you are".to_string());
                 self.lines.push(
-                    "  (remote commands arrive with the dive loop — this shell is local only)"
-                        .to_string(),
+                    "  (cycle a pane to 'map' with Ctrl-W t to see the subnet)".to_string(),
                 );
             }
             "clear" => {
@@ -92,8 +107,22 @@ mod tests {
         for c in cmd.chars() {
             shell.push_char(c);
         }
-        shell.submit();
+        if let Some(cmd) = shell.submit() {
+            shell.execute_local(&cmd);
+        }
         shell
+    }
+
+    #[test]
+    fn submit_returns_the_command_without_running_it() {
+        let mut shell = ShellState::new();
+        for c in "dive".chars() {
+            shell.push_char(c);
+        }
+        let cmd = shell.submit();
+        assert_eq!(cmd.as_deref(), Some("dive"));
+        // The shell itself did not act on it: no output beyond the echo.
+        assert_eq!(shell.lines.len(), 2);
     }
 
     #[test]
@@ -109,6 +138,8 @@ mod tests {
         let shell = typed("help");
         assert!(shell.lines.iter().any(|l| l.contains("echo <text>")));
         assert!(shell.lines.iter().any(|l| l.contains("clear")));
+        assert!(shell.lines.iter().any(|l| l.contains("dive [key]")));
+        assert!(shell.lines.iter().any(|l| l.contains("scan")));
     }
 
     #[test]
@@ -118,7 +149,9 @@ mod tests {
         for c in "clear".chars() {
             shell.push_char(c);
         }
-        shell.submit();
+        if let Some(cmd) = shell.submit() {
+            shell.execute_local(&cmd);
+        }
         assert!(shell.lines.is_empty());
     }
 
