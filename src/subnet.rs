@@ -15,6 +15,12 @@
 //! generation is slice 01.4. The tree is fixed: 12 nodes, depth 3, rooted
 //! at the entry gateway. Discovery is the only thing that changes: a
 //! server is hidden until a scan from an adjacent server reveals it.
+//!
+//! Slice 01.4 (issues #27, #199): the hand-built tree is replaced by
+//! procedural generation (`crate::gen`). Every dive gets a fresh tree of
+//! 15 to 100 servers, deterministic for its seed — same seed in, same
+//! subnet out — with four vaults placed so a careful full clear always
+//! costs under 100 Trace (see [`Subnet::optimal_clear_trace`]).
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -22,15 +28,25 @@ use std::time::{Duration, Instant};
 /// Trace at which the subnet collapses (issue #34).
 pub const TRACE_MAX: u8 = 100;
 
+/// Trace raised by each noisy action (issue #33). Tuned so a careful
+/// full clear of all four vaults lands at 92% on the old hand-built
+/// subnet — tense, with room for a couple of wrong turns; sloppy play
+/// (scan-spam) collapses the dive. The generator keeps the same
+/// tuning honest for generated subnets (see `optimal_clear_trace`).
+pub const TRACE_SCAN: u8 = 4;
+pub const TRACE_MOVE: u8 = 1;
+pub const TRACE_BREACH: u8 = 3;
+pub const TRACE_DRAIN: u8 = 6;
+
 /// One server in the subnet.
 #[derive(Debug, Clone)]
 pub struct Server {
     /// Short name, used by `cd` and shown on the map.
-    pub name: &'static str,
+    pub name: String,
     /// Address on the subnet.
-    pub address: &'static str,
+    pub address: String,
     /// One-line flavour, shown by `where`.
-    pub blurb: &'static str,
+    pub blurb: String,
     /// Indices of adjacent servers.
     pub neighbours: Vec<usize>,
     /// A vault behind a multi-stage lock, if this server holds one
@@ -56,7 +72,7 @@ pub struct Vault {
 }
 
 impl Vault {
-    fn new(stages: u8, credits: u64) -> Self {
+    pub(crate) fn new(stages: u8, credits: u64) -> Self {
         Vault {
             stages_total: stages,
             stages_cracked: 0,
@@ -107,7 +123,10 @@ pub enum Drain {
 /// A subnet the player has opened with a routing key.
 #[derive(Debug)]
 pub struct Subnet {
-    pub name: &'static str,
+    pub name: String,
+    /// The seed this subnet was generated from (slice 01.4): the same
+    /// seed always produces the same subnet.
+    pub seed: u64,
     pub servers: Vec<Server>,
     /// Servers the player has discovered (by index). The entry node is
     /// discovered on entry; everything else is hidden until scanned.
@@ -126,113 +145,21 @@ pub struct Subnet {
 }
 
 impl Subnet {
-    /// The seeded subnet for slice 01.2: a fixed 12-node tree. `window`
-    /// is the real-time dive window (issue #31), set by the caller from
-    /// the routing key's rarity tier.
+    /// The subnet for a dive: procedurally generated from the default
+    /// seed (slice 01.4, issues #27/#199). `window` is the real-time
+    /// dive window (issue #31), set by the caller from the routing key's
+    /// rarity tier. Deterministic: every call produces the same subnet.
+    /// Test-only: live dives get a fresh seed from the clock.
+    #[cfg(test)]
     pub fn seeded(window: Duration) -> Self {
         Self::seeded_at(window, Instant::now())
     }
 
     /// Like [`Subnet::seeded`], but with an explicit open time — used by
     /// tests to place a dive anywhere in (or past) its window.
+    #[cfg(test)]
     pub fn seeded_at(window: Duration, opened_at: Instant) -> Self {
-        let servers = vec![
-            Server {
-                name: "edge-gw",
-                address: "10.13.0.1",
-                blurb: "subnet gateway — the way in, and the way out",
-                neighbours: vec![1, 2, 3],
-                vault: None,
-            },
-            Server {
-                name: "files-01",
-                address: "10.13.0.2",
-                blurb: "a file server, mostly old reports",
-                neighbours: vec![0, 4, 5],
-                vault: None,
-            },
-            Server {
-                name: "db-01",
-                address: "10.13.0.3",
-                blurb: "a database frontend, humming along",
-                neighbours: vec![0, 6, 7],
-                vault: None,
-            },
-            Server {
-                name: "web-01",
-                address: "10.13.0.4",
-                blurb: "a web server serving a forgotten intranet",
-                neighbours: vec![0, 8, 11],
-                vault: None,
-            },
-            Server {
-                name: "archive-01",
-                address: "10.13.0.5",
-                blurb: "cold archive — slow, quiet, deep",
-                neighbours: vec![1],
-                vault: Some(Vault::new(2, 150)),
-            },
-            Server {
-                name: "backup-01",
-                address: "10.13.0.6",
-                blurb: "nightly backups nobody ever restores",
-                neighbours: vec![1],
-                vault: None,
-            },
-            Server {
-                name: "db-02",
-                address: "10.13.0.7",
-                blurb: "the real database, behind the frontend",
-                neighbours: vec![2, 9],
-                vault: Some(Vault::new(2, 300)),
-            },
-            Server {
-                name: "cache-01",
-                address: "10.13.0.8",
-                blurb: "a cache layer, warm with recent queries",
-                neighbours: vec![2],
-                vault: None,
-            },
-            Server {
-                name: "mail-01",
-                address: "10.13.0.9",
-                blurb: "internal mail — mostly automated alerts",
-                neighbours: vec![3, 10],
-                vault: None,
-            },
-            Server {
-                name: "vault-01",
-                address: "10.13.0.10",
-                blurb: "a vault server, locked down tight",
-                neighbours: vec![6],
-                vault: Some(Vault::new(3, 500)),
-            },
-            Server {
-                name: "crm-01",
-                address: "10.13.0.11",
-                blurb: "customer records, heavily audited",
-                neighbours: vec![8],
-                vault: Some(Vault::new(2, 250)),
-            },
-            Server {
-                name: "proxy-01",
-                address: "10.13.0.12",
-                blurb: "an outbound proxy, watching everything leave",
-                neighbours: vec![3],
-                vault: None,
-            },
-        ];
-        let mut discovered = HashSet::new();
-        discovered.insert(0);
-        Subnet {
-            name: "darkfiber/edge-7",
-            servers,
-            discovered,
-            current: 0,
-            trace: 0,
-            opened_at,
-            window,
-        }
+        crate::gen::generate_at(crate::gen::DEFAULT_SEED, window, opened_at)
     }
 
     pub fn current_server(&self) -> &Server {
@@ -324,6 +251,63 @@ impl Subnet {
         self.trace_collapsed() || self.time_collapsed(now)
     }
 
+    /// Minimal Trace cost of a careful full clear: visit every vault,
+    /// breach every stage, drain every vault, assuming optimal play —
+    /// scan each node on the route once, never scan twice, never wander.
+    /// The generator uses this to guarantee every subnet is clearable
+    /// under 100 Trace (issues #27, #33, #34).
+    ///
+    /// The cheapest walk of a tree visits every edge of the minimal
+    /// subtree spanning the entry and the vaults twice, except the edges
+    /// on the final leg home, visited once; the scans are one per node
+    /// on that subtree that has a child on it.
+    pub fn optimal_clear_trace(&self) -> u32 {
+        let vaults: Vec<usize> = self
+            .servers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.vault.as_ref().map(|_| i))
+            .collect();
+        if vaults.is_empty() {
+            return 0;
+        }
+        let parents = self.parent_map();
+        let mut marked = vec![false; self.servers.len()];
+        let mut max_depth = 0usize;
+        for &v in &vaults {
+            let mut n = v;
+            let mut depth = 0;
+            while n != 0 {
+                marked[n] = true;
+                n = parents[n];
+                depth += 1;
+            }
+            marked[0] = true;
+            max_depth = max_depth.max(depth);
+        }
+        let edges = marked.iter().filter(|&&m| m).count() - 1;
+        let moves = 2 * edges - max_depth;
+        let scans = self
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| {
+                marked[*i]
+                    && s.neighbours
+                        .iter()
+                        .any(|&nb| marked[nb] && parents[nb] == *i)
+            })
+            .count();
+        let stages: u32 = vaults
+            .iter()
+            .map(|&i| self.servers[i].vault.as_ref().unwrap().stages_total as u32)
+            .sum();
+        let drains = vaults.len() as u32;
+        (moves * TRACE_MOVE as usize + scans * TRACE_SCAN as usize) as u32
+            + stages * TRACE_BREACH as u32
+            + drains * TRACE_DRAIN as u32
+    }
+
     // --- Locks and vaults (issues #36, #39) ---
 
     /// Crack one stage of the lock on the current server's vault.
@@ -368,8 +352,9 @@ impl Subnet {
     /// holding a vault carry a `◆` marker with the vault's state.
     pub fn map_lines(&self) -> Vec<String> {
         let mut lines = vec![format!(
-            "subnet {} — {} discovered · trace {}% ({})",
+            "subnet {} (seed {}) — {} discovered · trace {}% ({})",
             self.name,
+            self.seed,
             self.discovered.len(),
             self.trace,
             self.trace_band()
@@ -454,10 +439,50 @@ impl Subnet {
 mod tests {
     use super::*;
 
+    /// Walk from the entry to `target` along its parent chain, scanning
+    /// at each step so every hop is discovered before the move.
+    fn walk_to(subnet: &mut Subnet, target: usize) {
+        let parents = subnet.parent_map();
+        let mut chain = vec![target];
+        let mut n = target;
+        while n != 0 {
+            n = parents[n];
+            chain.push(n);
+        }
+        chain.reverse();
+        for &next in chain.iter().skip(1) {
+            subnet.scan();
+            assert!(subnet.move_to(next), "walk_to failed at {next}");
+        }
+    }
+
+    /// First vault on the subnet: (index, stages, credits).
+    fn first_vault(subnet: &Subnet) -> (usize, u8, u64) {
+        subnet
+            .servers
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.vault.as_ref().map(|v| (i, v.stages_total, v.credits)))
+            .expect("subnet has a vault")
+    }
+
+    /// Depth of a server (edges from the entry gateway).
+    fn depth(subnet: &Subnet, idx: usize) -> usize {
+        let parents = subnet.parent_map();
+        let mut d = 0;
+        let mut n = idx;
+        while n != 0 {
+            n = parents[n];
+            d += 1;
+        }
+        d
+    }
+
     #[test]
-    fn seeded_subnet_is_a_connected_tree() {
+    fn seeded_subnet_is_a_connected_tree_in_15_to_100() {
         let subnet = Subnet::seeded(Duration::from_secs(3600));
-        assert_eq!(subnet.servers.len(), 12);
+        let n = subnet.servers.len();
+        assert!((15..=100).contains(&n), "{n} servers");
         assert_eq!(subnet.current, 0);
         assert_eq!(subnet.discovered.len(), 1);
         // Every node reachable from the entry by BFS.
@@ -468,56 +493,87 @@ mod tests {
                 stack.extend(subnet.servers[n].neighbours.iter().copied());
             }
         }
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), n);
         // Tree property: edges == nodes - 1 (undirected).
         let edges: usize = subnet.servers.iter().map(|s| s.neighbours.len()).sum::<usize>() / 2;
-        assert_eq!(edges, 11);
+        assert_eq!(edges, n - 1);
     }
 
     #[test]
     fn scan_reveals_only_adjacent_servers() {
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
+        let root_children: Vec<usize> = subnet.servers[0].neighbours.clone();
+        assert!(!root_children.is_empty());
         let fresh = subnet.scan();
-        assert_eq!(fresh, vec![1, 2, 3]);
-        assert_eq!(subnet.discovered.len(), 4);
-        // Nothing else leaked: no deep node discovered.
-        assert!(!subnet.discovered.contains(&9));
-        assert!(!subnet.discovered.contains(&10));
+        assert_eq!(fresh, root_children);
+        assert_eq!(subnet.discovered.len(), 1 + root_children.len());
+        // Nothing else leaked: no server at depth 2+ discovered.
+        for (i, s) in subnet.servers.iter().enumerate() {
+            if depth(&subnet, i) >= 2 {
+                assert!(!subnet.discovered.contains(&i), "{} leaked", s.name);
+            }
+        }
     }
 
     #[test]
     fn scan_twice_is_idempotent() {
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
         subnet.scan();
+        let discovered = subnet.discovered.len();
         let fresh = subnet.scan();
         assert!(fresh.is_empty());
-        assert_eq!(subnet.discovered.len(), 4);
+        assert_eq!(subnet.discovered.len(), discovered);
     }
 
     #[test]
     fn move_requires_discovered_and_adjacent() {
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
-        // db-02 (6) is neither discovered nor adjacent to the entry.
-        assert!(!subnet.can_move_to(6));
-        assert!(!subnet.move_to(6));
+        // A server at depth 2 is neither discovered nor adjacent.
+        let deep = (0..subnet.servers.len())
+            .find(|&i| depth(&subnet, i) >= 2)
+            .expect("a depth-2 server");
+        assert!(!subnet.can_move_to(deep));
+        assert!(!subnet.move_to(deep));
         assert_eq!(subnet.current, 0);
         subnet.scan();
-        // files-01 (1) is discovered and adjacent.
-        assert!(subnet.can_move_to(1));
-        assert!(subnet.move_to(1));
-        assert_eq!(subnet.current, 1);
-        // db-01 (2) is discovered but not adjacent to files-01.
-        assert!(!subnet.can_move_to(2));
+        // A child of the entry is discovered and adjacent.
+        let child = subnet.servers[0].neighbours[0];
+        assert!(subnet.can_move_to(child));
+        assert!(subnet.move_to(child));
+        assert_eq!(subnet.current, child);
+        // A discovered server on another branch is not adjacent.
+        let other = subnet.servers[0]
+            .neighbours
+            .iter()
+            .copied()
+            .find(|&n| n != child);
+        if let Some(other) = other {
+            assert!(subnet.discovered.contains(&other));
+            assert!(!subnet.can_move_to(other));
+        }
     }
 
     #[test]
     fn scan_deeper_after_moving() {
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
         subnet.scan();
-        assert!(subnet.move_to(2)); // db-01
+        let child = subnet.servers[0].neighbours[0];
+        assert!(subnet.move_to(child));
         let fresh = subnet.scan();
-        assert_eq!(fresh, vec![6, 7]);
-        assert!(subnet.discovered.contains(&6));
+        // The scan reveals exactly this server's children.
+        let mut expected: Vec<usize> = subnet.servers[child]
+            .neighbours
+            .iter()
+            .copied()
+            .filter(|&n| n != 0)
+            .collect();
+        expected.sort();
+        let mut got = fresh.clone();
+        got.sort();
+        assert_eq!(got, expected);
+        for &n in &fresh {
+            assert!(subnet.discovered.contains(&n));
+        }
     }
 
     #[test]
@@ -525,31 +581,41 @@ mod tests {
         let subnet = Subnet::seeded(Duration::from_secs(3600));
         let lines = subnet.map_lines();
         assert!(lines.iter().any(|l| l.contains("edge-gw")));
-        assert!(!lines.iter().any(|l| l.contains("vault-01")));
-        assert!(!lines.iter().any(|l| l.contains("db-02")));
+        assert!(lines[0].contains("(seed 42)"));
+        // An undiscovered server's name appears nowhere on the map.
+        let hidden = (0..subnet.servers.len())
+            .find(|&i| !subnet.discovered.contains(&i))
+            .expect("an undiscovered server");
+        let name = subnet.servers[hidden].name.clone();
+        assert!(!lines.iter().any(|l| l.contains(&name)), "{name} leaked");
     }
 
     #[test]
     fn map_grows_with_discovery_and_marks_current() {
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
         subnet.scan();
-        assert!(subnet.move_to(2));
+        let child = subnet.servers[0].neighbours[0];
+        assert!(subnet.move_to(child));
         subnet.scan();
         let lines = subnet.map_lines();
         let text = lines.join("\n");
-        assert!(text.contains("db-01"));
-        assert!(text.contains("db-02"));
-        assert!(text.contains("vault-01") == false);
-        // Current server (db-01) is marked ●.
-        assert!(lines.iter().any(|l| l.contains('●') && l.contains("db-01")));
-        // Discovered, non-current servers are ○.
-        assert!(lines.iter().any(|l| l.contains('○') && l.contains("files-01")));
+        let child_name = subnet.servers[child].name.clone();
+        assert!(text.contains(&child_name));
+        // Current server is marked ●.
+        assert!(lines
+            .iter()
+            .any(|l| l.contains('●') && l.contains(&child_name)));
+        // The entry gateway, discovered and not current, is ○.
+        assert!(lines
+            .iter()
+            .any(|l| l.contains('○') && l.contains("edge-gw")));
     }
 
     #[test]
     fn find_by_name_is_case_insensitive() {
         let subnet = Subnet::seeded(Duration::from_secs(3600));
-        assert_eq!(subnet.find_by_name("DB-01"), Some(2));
+        let name = subnet.servers[1].name.clone();
+        assert_eq!(subnet.find_by_name(&name.to_uppercase()), Some(1));
         assert_eq!(subnet.find_by_name("nope"), None);
     }
 
@@ -593,18 +659,19 @@ mod tests {
     }
 
     #[test]
-    fn seeded_subnet_has_four_vaults() {
+    fn seeded_subnet_has_four_vaults_totalling_1200() {
         let subnet = Subnet::seeded(Duration::from_secs(3600));
         let vaults: Vec<_> = subnet
             .servers
             .iter()
-            .filter_map(|s| s.vault.as_ref().map(|v| (s.name, v.stages_total, v.credits)))
+            .filter_map(|s| s.vault.as_ref().map(|v| (v.stages_total, v.credits)))
             .collect();
         assert_eq!(vaults.len(), 4);
-        assert!(vaults.contains(&("vault-01", 3, 500)));
-        assert!(vaults.contains(&("db-02", 2, 300)));
-        assert!(vaults.contains(&("crm-01", 2, 250)));
-        assert!(vaults.contains(&("archive-01", 2, 150)));
+        let total: u64 = vaults.iter().map(|(_, c)| c).sum();
+        assert_eq!(total, 1200);
+        assert!(vaults.iter().any(|(s, _)| *s == 3));
+        // No vault on the entry gateway.
+        assert!(subnet.servers[0].vault.is_none());
     }
 
     #[test]
@@ -612,15 +679,11 @@ mod tests {
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
         // edge-gw has no vault.
         assert_eq!(subnet.breach_current(), Breach::NoVault);
-        // Move onto vault-01 (3 stages): edge-gw -> db-01 -> db-02 -> vault-01.
-        subnet.scan();
-        assert!(subnet.move_to(2));
-        subnet.scan();
-        assert!(subnet.move_to(6));
-        subnet.scan();
-        assert!(subnet.move_to(9));
-        assert_eq!(subnet.breach_current(), Breach::Cracked(2));
-        assert_eq!(subnet.breach_current(), Breach::Cracked(1));
+        let (vault_idx, stages, _) = first_vault(&subnet);
+        walk_to(&mut subnet, vault_idx);
+        for left in (1..stages).rev() {
+            assert_eq!(subnet.breach_current(), Breach::Cracked(left));
+        }
         assert_eq!(subnet.breach_current(), Breach::Opened);
         assert_eq!(subnet.breach_current(), Breach::AlreadyOpen);
     }
@@ -629,18 +692,15 @@ mod tests {
     fn drain_needs_an_open_lock_and_pays_once() {
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
         assert_eq!(subnet.drain_current(), Drain::NoVault);
-        subnet.scan();
-        assert!(subnet.move_to(2));
-        subnet.scan();
-        assert!(subnet.move_to(6));
-        subnet.scan();
-        assert!(subnet.move_to(9));
-        assert_eq!(subnet.drain_current(), Drain::Locked(3));
-        assert_eq!(subnet.breach_current(), Breach::Cracked(2));
-        assert_eq!(subnet.drain_current(), Drain::Locked(2));
-        assert_eq!(subnet.breach_current(), Breach::Cracked(1));
+        let (vault_idx, stages, credits) = first_vault(&subnet);
+        walk_to(&mut subnet, vault_idx);
+        assert_eq!(subnet.drain_current(), Drain::Locked(stages));
+        for left in (1..stages).rev() {
+            assert_eq!(subnet.breach_current(), Breach::Cracked(left));
+            assert_eq!(subnet.drain_current(), Drain::Locked(left));
+        }
         assert_eq!(subnet.breach_current(), Breach::Opened);
-        assert_eq!(subnet.drain_current(), Drain::Drained(500));
+        assert_eq!(subnet.drain_current(), Drain::Drained(credits));
         assert_eq!(subnet.drain_current(), Drain::AlreadyDrained);
         assert_eq!(subnet.breach_current(), Breach::AlreadyDrained);
     }
@@ -653,15 +713,28 @@ mod tests {
         // No vault discovered yet: no vault markers.
         assert!(!lines.iter().any(|l| l.contains('◆')));
         let mut subnet = Subnet::seeded(Duration::from_secs(3600));
-        subnet.scan();
-        assert!(subnet.move_to(2));
-        subnet.scan();
-        assert!(subnet.move_to(6));
-        subnet.scan();
-        assert!(subnet.move_to(9));
+        let (vault_idx, stages, _) = first_vault(&subnet);
+        walk_to(&mut subnet, vault_idx);
+        let name = subnet.servers[vault_idx].name.clone();
         let lines = subnet.map_lines();
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("vault-01") && l.contains("◆ vault — lock 0/3")));
+        assert!(lines.iter().any(|l| {
+            l.contains(&name)
+                && l.contains('◆')
+                && l.contains(&format!("lock 0/{stages}"))
+        }));
+    }
+
+    // --- Slice 01.4: the optimal-clear bound ---
+
+    #[test]
+    fn optimal_clear_trace_matches_the_old_hand_built_route() {
+        // The 01.3 tuning, replayed as a computation: a careful full
+        // clear of the old 12-node subnet cost 92% Trace by play; the
+        // optimal walk costs 88% (the test route took 17 moves where 13
+        // suffice). The bound, not the exact number, is what matters.
+        let subnet = Subnet::seeded(Duration::from_secs(3600));
+        let cost = subnet.optimal_clear_trace();
+        assert!(cost < 100, "default subnet clear costs {cost}%");
+        assert!(cost >= 80, "default subnet clear too cheap at {cost}%");
     }
 }

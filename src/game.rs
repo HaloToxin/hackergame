@@ -15,21 +15,18 @@
 //! Dive and wallet state are per-session for now: quitting returns the
 //! player to the homelab with the starter key and an empty wallet.
 //! Encrypted keys and decryption arrive in milestone 30.
+//!
+//! Slice 01.4 (issues #27, #199): every dive opens a freshly generated
+//! subnet (see `crate::gen`). A dive with no seed gets one from the
+//! clock, so every dive is different; `dive [key] [seed]` replays the
+//! subnet that seed generates, and `seed` shows the current dive's seed.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::subnet::{Breach, Drain, Subnet};
+use crate::subnet::{Breach, Drain, Subnet, TRACE_BREACH, TRACE_DRAIN, TRACE_MOVE, TRACE_SCAN};
 
 /// The starter key: decrypted, low-tier, enough to open the seeded subnet.
 pub const STARTER_KEY: &str = "DF-LOW-7F3A";
-
-/// Trace raised by each noisy action (issue #33). Tuned so a careful
-/// full clear of all four vaults lands at 92% — tense, with room for a
-/// couple of wrong turns; sloppy play (scan-spam) collapses the dive.
-pub const TRACE_SCAN: u8 = 4;
-pub const TRACE_MOVE: u8 = 1;
-pub const TRACE_BREACH: u8 = 3;
-pub const TRACE_DRAIN: u8 = 6;
 
 /// Dive window by routing-key rarity tier (issue #31: 1–3 hours). Only
 /// low-tier keys exist so far; mid/high tiers arrive with key rarity
@@ -111,6 +108,21 @@ pub struct Game {
     /// A subnet the player jacked out of with `home`: discovery and
     /// position are kept, so `dive` returns to it instead of reopening.
     pub parked: Option<Subnet>,
+    /// Fresh dives opened this session: mixed into the clock when a
+    /// new seed is derived, so two dives never share a seed.
+    pub dives: u64,
+}
+
+/// A fresh seed for a new dive: the wall clock mixed with a
+/// per-session counter, so every dive is different (#27) and two dives
+/// in the same session never collide even if the clock hasn't visibly
+/// moved.
+fn fresh_seed(counter: u64) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    crate::rng::fresh_seed(nanos, counter)
 }
 
 impl Game {
@@ -120,6 +132,7 @@ impl Game {
             credits: 0,
             subnet: None,
             parked: None,
+            dives: 0,
         }
     }
 
@@ -141,15 +154,17 @@ impl Game {
         format!("hacker@{}:~$ ", self.location_name())
     }
 
-    /// Open the seeded subnet with a held routing key (issue #24, #25).
-    /// With no argument the starter key is used; a named key must be one
-    /// the player holds. Returns the lines to print in the shell.
-    pub fn dive(&mut self, key: Option<&str>) -> Vec<String> {
-        if self.subnet.is_some() {
+    /// Open a subnet with a held routing key (issue #24, #25). With no
+    /// argument the starter key is used; a named key must be one the
+    /// player holds. `seed` replays a generated subnet (slice 01.4);
+    /// without one, the dive gets a fresh seed from the clock, so every
+    /// dive is different (#27). Returns the lines to print in the shell.
+    pub fn dive(&mut self, key: Option<&str>, seed: Option<u64>) -> Vec<String> {
+        if let Some(subnet) = &self.subnet {
             let at = self.location_name();
             return vec![format!(
                 "already in subnet {} — you are at {at} (use 'home' to jack out)",
-                self.subnet.as_ref().unwrap().name
+                subnet.name
             )];
         }
         let key = match key {
@@ -169,20 +184,21 @@ impl Game {
         let now = Instant::now();
         // A parked subnet (jacked out of with `home`) is returned to as-is
         // — unless it collapsed while parked, in which case it is gone and
-        // the key opens a fresh subnet instead.
+        // the key opens a fresh subnet instead. An explicit seed is the
+        // one exception: it opens that subnet, abandoning the parked one.
         if let Some(parked) = self.parked.take() {
             if parked.collapsed(now) {
                 let mut lines = self.collapse_lines(&parked, now);
-                lines.push(format!(
-                    "key {key} accepted — opening a fresh subnet {}",
+                let fresh = seed.unwrap_or_else(|| fresh_seed(self.dives));
+                lines.extend(self.open_fresh(&key, fresh));
+                return lines;
+            }
+            if let Some(want) = seed {
+                let mut lines = vec![format!(
+                    "abandoned subnet {} — its discovery and undrained vaults are lost.",
                     parked.name
-                ));
-                let entry = Subnet::seeded(window_for_key(&key));
-                let entry_name = entry.current_server().name.to_string();
-                self.subnet = Some(entry);
-                lines.push(format!(
-                    "jacked in at {entry_name}. 'scan' to look around, 'map' pane to see the subnet."
-                ));
+                )];
+                lines.extend(self.open_fresh(&key, want));
                 return lines;
             }
             let at = parked.current_server().name.to_string();
@@ -192,14 +208,43 @@ impl Game {
                 "key {key} accepted — returning to subnet {name} at {at}"
             )];
         }
-        let subnet = Subnet::seeded(window_for_key(&key));
-        let name = subnet.name.to_string();
+        let seed = seed.unwrap_or_else(|| fresh_seed(self.dives));
+        self.open_fresh(&key, seed)
+    }
+
+    /// Open a fresh generated subnet with `seed` and return the
+    /// announcement lines. Counts as a dive for seed derivation.
+    fn open_fresh(&mut self, key: &str, seed: u64) -> Vec<String> {
+        self.dives += 1;
+        let subnet = crate::gen::generate(seed, window_for_key(key));
+        let name = subnet.name.clone();
         let entry = subnet.current_server().name.to_string();
         self.subnet = Some(subnet);
         vec![
-            format!("key {key} accepted — opening subnet {name}"),
+            format!("key {key} accepted — opening subnet {name} (seed {seed})"),
             format!("jacked in at {entry}. 'scan' to look around, 'map' pane to see the subnet."),
         ]
+    }
+
+    /// Show the current dive's seed (slice 01.4), or how the next dive
+    /// gets one. A seed replays its subnet exactly.
+    pub fn seed_status(&self) -> Vec<String> {
+        match &self.subnet {
+            Some(subnet) => vec![format!(
+                "subnet {} — seed {} ('dive <key> <seed>' replays it)",
+                subnet.name, subnet.seed
+            )],
+            None => {
+                if let Some(parked) = &self.parked {
+                    vec![format!(
+                        "no dive open — subnet {} (seed {}) is parked; 'dive' returns to it",
+                        parked.name, parked.seed
+                    )]
+                } else {
+                    vec!["no dive active — the next dive gets a fresh seed ('dive [key] [seed]' to pick one)".to_string()]
+                }
+            }
+        }
     }
 
     /// Jack out to the homelab. The subnet is parked, not closed: `dive`
@@ -415,7 +460,10 @@ impl Game {
             Some(subnet) => {
                 let s = subnet.current_server();
                 vec![
-                    format!("in subnet {} — at {} ({})", subnet.name, s.name, s.address),
+                    format!(
+                        "in subnet {} (seed {}) — at {} ({})",
+                        subnet.name, subnet.seed, s.name, s.address
+                    ),
                     format!("  {}", s.blurb),
                     format!(
                         "  {} of {} servers discovered · trace {}% ({})",
@@ -499,7 +547,8 @@ impl Game {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::subnet::TRACE_MAX;
+    use crate::subnet::{TRACE_MAX, TRACE_MOVE, TRACE_SCAN};
+    use std::collections::HashMap;
 
 
     #[test]
@@ -516,7 +565,7 @@ mod tests {
     fn dive_without_a_key_fails() {
         let mut game = Game::new();
         game.keys.clear();
-        let lines = game.dive(None);
+        let lines = game.dive(None, None);
         assert!(game.subnet.is_none());
         assert!(lines.iter().any(|l| l.contains("no routing key")));
     }
@@ -524,7 +573,7 @@ mod tests {
     #[test]
     fn dive_with_the_starter_key_opens_the_subnet() {
         let mut game = Game::new();
-        let lines = game.dive(None);
+        let lines = game.dive(None, None);
         assert!(game.subnet.is_some());
         assert!(!game.at_homelab());
         assert_eq!(game.location_name(), "edge-gw");
@@ -535,7 +584,7 @@ mod tests {
     #[test]
     fn dive_with_an_unknown_key_fails() {
         let mut game = Game::new();
-        let lines = game.dive(Some("DF-LOW-DEAD"));
+        let lines = game.dive(Some("DF-LOW-DEAD"), None);
         assert!(game.subnet.is_none());
         assert!(lines.iter().any(|l| l.contains("no such key")));
     }
@@ -543,8 +592,8 @@ mod tests {
     #[test]
     fn dive_twice_reports_already_inside() {
         let mut game = Game::new();
-        game.dive(None);
-        let lines = game.dive(None);
+        game.dive(None, None);
+        let lines = game.dive(None, None);
         assert!(lines.iter().any(|l| l.contains("already in subnet")));
     }
 
@@ -558,17 +607,25 @@ mod tests {
     #[test]
     fn scan_after_dive_discovers_neighbours() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
+        let root_degree = game.subnet.as_ref().unwrap().servers[0].neighbours.len();
         let lines = game.scan();
-        assert!(lines.iter().any(|l| l.contains("3 new servers")));
-        assert!(lines.iter().any(|l| l.contains("files-01")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains(&format!("{root_degree} new server"))));
+        assert_eq!(
+            game.subnet.as_ref().unwrap().discovered.len(),
+            1 + root_degree
+        );
     }
 
     #[test]
     fn move_to_undiscovered_server_fails() {
         let mut game = Game::new();
-        game.dive(None);
-        let lines = game.move_to("vault-01");
+        game.dive(None, None);
+        // A vault server sits deep in the tree: undiscovered from the entry.
+        let (vault_name, _, _) = first_vault(&game);
+        let lines = game.move_to(&vault_name);
         assert!(lines.iter().any(|l| l.contains("undiscovered")));
         assert_eq!(game.location_name(), "edge-gw");
     }
@@ -576,36 +633,56 @@ mod tests {
     #[test]
     fn move_to_adjacent_server_works() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         game.scan();
-        let lines = game.move_to("db-01");
-        assert_eq!(game.location_name(), "db-01");
-        assert!(lines.iter().any(|l| l.contains("now at db-01")));
+        let child = game.subnet.as_ref().unwrap().servers[0].neighbours[0];
+        let name = game.subnet.as_ref().unwrap().servers[child].name.clone();
+        let lines = game.move_to(&name);
+        assert_eq!(game.location_name(), name);
+        assert!(lines.iter().any(|l| l.contains(&format!("now at {name}"))));
     }
 
     #[test]
     fn where_reports_location_and_discovery() {
         let mut game = Game::new();
         assert!(game.where_am_i().iter().any(|l| l.contains("homelab")));
-        game.dive(None);
+        game.dive(None, None);
         game.scan();
+        let subnet = game.subnet.as_ref().unwrap();
+        let expect = format!(
+            "{} of {} servers discovered",
+            subnet.discovered.len(),
+            subnet.servers.len()
+        );
         let lines = game.where_am_i();
-        assert!(lines.iter().any(|l| l.contains("4 of 12 servers discovered")));
+        assert!(lines.iter().any(|l| l.contains(&expect)));
+        assert!(lines.iter().any(|l| l.contains("(seed ")));
     }
 
     #[test]
     fn home_parks_the_subnet_and_dive_returns_to_it() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         game.scan();
-        assert!(game.move_to("db-01").iter().any(|l| l.contains("now at db-01")));
+        let child = game.subnet.as_ref().unwrap().servers[0].neighbours[0];
+        let name = game.subnet.as_ref().unwrap().servers[child].name.clone();
+        assert!(game
+            .move_to(&name)
+            .iter()
+            .any(|l| l.contains(&format!("now at {name}"))));
         game.home();
         assert!(game.at_homelab());
         assert!(game.where_am_i().iter().any(|l| l.contains("still open")));
-        game.dive(None);
+        game.dive(None, None);
         // Discovery and position survived the round trip.
-        assert_eq!(game.location_name(), "db-01");
-        assert!(game.where_am_i().iter().any(|l| l.contains("4 of 12 servers discovered")));
+        assert_eq!(game.location_name(), name);
+        let subnet = game.subnet.as_ref().unwrap();
+        let expect = format!(
+            "{} of {} servers discovered",
+            subnet.discovered.len(),
+            subnet.servers.len()
+        );
+        assert!(game.where_am_i().iter().any(|l| l.contains(&expect)));
     }
 
     #[test]
@@ -614,6 +691,67 @@ mod tests {
         let lines = game.keys_list();
         assert!(lines.iter().any(|l| l.contains(STARTER_KEY)));
         assert!(lines.iter().any(|l| l.contains("decrypted, low-tier")));
+    }
+
+    /// BFS route (server names) from the player's current server to
+    /// `target`, over the full subnet graph.
+    fn route_to(game: &Game, target: &str) -> Vec<String> {
+        let subnet = game.subnet.as_ref().unwrap();
+        let target_idx = subnet.find_by_name(target).expect("target exists");
+        let start = subnet.current;
+        let mut prev: HashMap<usize, usize> = HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        prev.insert(start, start);
+        queue.push_back(start);
+        while let Some(n) = queue.pop_front() {
+            if n == target_idx {
+                break;
+            }
+            for &nb in &subnet.servers[n].neighbours {
+                if let std::collections::hash_map::Entry::Vacant(e) = prev.entry(nb) {
+                    e.insert(n);
+                    queue.push_back(nb);
+                }
+            }
+        }
+        let mut path = vec![target_idx];
+        let mut n = target_idx;
+        while n != start {
+            n = prev[&n];
+            path.push(n);
+        }
+        path.reverse();
+        path.into_iter()
+            .skip(1)
+            .map(|i| subnet.servers[i].name.clone())
+            .collect()
+    }
+
+    /// Walk a route the way a player would: scan only where the next
+    /// hop is still undiscovered, then move.
+    fn walk_route(game: &mut Game, route: &[String]) {
+        for next in route {
+            let idx = game.subnet.as_ref().unwrap().find_by_name(next).unwrap();
+            if !game.subnet.as_ref().unwrap().discovered.contains(&idx) {
+                game.scan();
+            }
+            let out = game.move_to(next);
+            assert!(
+                out.iter().any(|l| l.contains("now at")),
+                "walk failed at {next}: {out:?}"
+            );
+        }
+    }
+
+    /// First vault on the subnet: (name, stages, credits).
+    fn first_vault(game: &Game) -> (String, u8, u64) {
+        game.subnet
+            .as_ref()
+            .unwrap()
+            .servers
+            .iter()
+            .find_map(|s| s.vault.as_ref().map(|v| (s.name.clone(), v.stages_total, v.credits)))
+            .expect("a vault server")
     }
 
     // --- Slice 01.3: locks, Trace, collapse, vault, wallet ---
@@ -630,11 +768,13 @@ mod tests {
     #[test]
     fn scan_and_move_raise_trace() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         assert_eq!(game.subnet.as_ref().unwrap().trace, 0);
         game.scan();
         assert_eq!(game.subnet.as_ref().unwrap().trace, TRACE_SCAN);
-        game.move_to("db-01");
+        let child = game.subnet.as_ref().unwrap().servers[0].neighbours[0];
+        let name = game.subnet.as_ref().unwrap().servers[child].name.clone();
+        game.move_to(&name);
         assert_eq!(
             game.subnet.as_ref().unwrap().trace,
             TRACE_SCAN + TRACE_MOVE
@@ -644,43 +784,51 @@ mod tests {
     #[test]
     fn breach_and_drain_a_vault_pay_the_wallet() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         // No vault on the entry gateway.
         assert!(game.breach().iter().any(|l| l.contains("no lock")));
         assert!(game.drain().iter().any(|l| l.contains("no vault")));
-        // Route to vault-01: edge-gw -> db-01 -> db-02 -> vault-01.
-        game.scan();
-        game.move_to("db-01");
-        game.scan();
-        game.move_to("db-02");
-        game.scan();
-        game.move_to("vault-01");
-        assert!(game.vault_status().iter().any(|l| l.contains("lock 0/3")));
+        let (name, stages, credits) = first_vault(&game);
+        let route = route_to(&game, &name);
+        walk_route(&mut game, &route);
+        assert!(game
+            .vault_status()
+            .iter()
+            .any(|l| l.contains(&format!("lock 0/{stages}"))));
         assert!(game.drain().iter().any(|l| l.contains("still locked")));
-        assert!(game.breach().iter().any(|l| l.contains("2 stages left")));
-        assert!(game.breach().iter().any(|l| l.contains("1 stage left")));
+        for left in (1..stages).rev() {
+            assert!(game
+                .breach()
+                .iter()
+                .any(|l| l.contains(&format!("{left} stage"))));
+        }
         assert!(game.breach().iter().any(|l| l.contains("lock open")));
         assert!(game.breach().iter().any(|l| l.contains("already open")));
         let lines = game.drain();
-        assert!(lines.iter().any(|l| l.contains("drained 500 credits")));
-        assert_eq!(game.credits, 500);
-        assert!(game.balance().iter().any(|l| l.contains("500 credits")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains(&format!("drained {credits} credits"))));
+        assert_eq!(game.credits, credits);
+        assert!(game
+            .balance()
+            .iter()
+            .any(|l| l.contains(&format!("{credits} credits"))));
         assert!(game.drain().iter().any(|l| l.contains("already drained")));
     }
 
     #[test]
     fn trace_collapse_ends_the_dive_but_keeps_the_wallet() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         // Drain one vault first so there is something to keep.
-        game.scan();
-        game.move_to("files-01");
-        game.scan();
-        game.move_to("archive-01");
-        game.breach();
-        game.breach();
+        let (name, stages, credits) = first_vault(&game);
+        let route = route_to(&game, &name);
+        walk_route(&mut game, &route);
+        for _ in 0..stages {
+            game.breach();
+        }
         game.drain();
-        assert_eq!(game.credits, 150);
+        assert_eq!(game.credits, credits);
         // Scan-spam the rest of the way to 100% Trace.
         for _ in 0..30 {
             if game.subnet.is_none() {
@@ -694,12 +842,14 @@ mod tests {
         let lines = game.tick(Instant::now());
         assert!(game.subnet.is_none());
         assert!(game.parked.is_none());
-        assert_eq!(game.credits, 150);
+        assert_eq!(game.credits, credits);
         assert!(lines.iter().any(|l| l.contains("COLLAPSE")));
         assert!(lines.iter().any(|l| l.contains("Trace hit 100%")));
-        assert!(lines.iter().any(|l| l.contains("kept: 150 credits")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains(&format!("kept: {credits} credits"))));
         // A fresh dive opens a new subnet with fresh vaults.
-        game.dive(None);
+        game.dive(None, None);
         assert!(game.subnet.is_some());
         assert_eq!(game.subnet.as_ref().unwrap().trace, 0);
     }
@@ -707,7 +857,7 @@ mod tests {
     #[test]
     fn time_collapse_ends_a_parked_dive() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         game.scan();
         game.home();
         assert!(game.parked.is_some());
@@ -722,15 +872,15 @@ mod tests {
     #[test]
     fn dive_into_a_collapsed_parked_subnet_opens_a_fresh_one() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         game.home();
         assert!(game.parked.is_some());
         // Age the parked subnet past its window without ticking: the
         // collapse is discovered by `dive` itself.
         game.age_subnets(Duration::from_secs(3601));
-        let lines = game.dive(None);
+        let lines = game.dive(None, None);
         assert!(lines.iter().any(|l| l.contains("COLLAPSE")));
-        assert!(lines.iter().any(|l| l.contains("opening a fresh subnet")));
+        assert!(lines.iter().any(|l| l.contains("opening subnet")));
         assert!(game.subnet.is_some());
         assert_eq!(game.subnet.as_ref().unwrap().trace, 0);
     }
@@ -738,7 +888,7 @@ mod tests {
     #[test]
     fn uptime_estimates_time_left_without_a_countdown() {
         let mut game = Game::new();
-        game.dive(None);
+        game.dive(None, None);
         let lines = game.uptime(Instant::now());
         let text = lines.join("\n");
         assert!(text.contains("up 0s") || text.contains("up 1s"));
@@ -767,7 +917,7 @@ mod tests {
             .trace_status()
             .iter()
             .any(|l| l.contains("no dive active")));
-        game.dive(None);
+        game.dive(None, None);
         assert!(game
             .trace_status()
             .iter()
@@ -782,50 +932,96 @@ mod tests {
     #[test]
     fn full_clear_of_all_four_vaults_stays_under_100_trace() {
         let mut game = Game::new();
-        game.dive(None);
-        // archive-01: scan, cd files-01, scan, cd archive-01, breach x2, drain.
-        game.scan();
-        game.move_to("files-01");
-        game.scan();
-        game.move_to("archive-01");
-        game.breach();
-        game.breach();
-        game.drain();
-        // db-02: back to edge-gw, cd db-01, scan, cd db-02, scan, breach x2, drain.
-        game.move_to("files-01");
-        game.move_to("edge-gw");
-        game.move_to("db-01");
-        game.scan();
-        game.move_to("db-02");
-        game.scan();
-        game.breach();
-        game.breach();
-        game.drain();
-        // crm-01: back to edge-gw, cd web-01, scan, cd mail-01, scan, cd crm-01, breach x2, drain.
-        game.move_to("db-01");
-        game.move_to("edge-gw");
-        game.move_to("web-01");
-        game.scan();
-        game.move_to("mail-01");
-        game.scan();
-        game.move_to("crm-01");
-        game.breach();
-        game.breach();
-        game.drain();
-        // vault-01: back to db-02, cd vault-01, breach x3, drain.
-        game.move_to("mail-01");
-        game.move_to("web-01");
-        game.move_to("edge-gw");
-        game.move_to("db-01");
-        game.move_to("db-02");
-        game.move_to("vault-01");
-        game.breach();
-        game.breach();
-        game.breach();
-        game.drain();
-        assert_eq!(game.credits, 150 + 300 + 250 + 500);
+        game.dive(None, None);
+        // Visit every vault in nearest-first order, walking the
+        // shortest route each time and scanning only where the next hop
+        // is still undiscovered — optimal play.
+        loop {
+            let next = game
+                .subnet
+                .as_ref()
+                .unwrap()
+                .servers
+                .iter()
+                .filter(|s| matches!(&s.vault, Some(v) if !v.drained))
+                .map(|s| s.name.clone())
+                .min_by_key(|name| route_to(&game, name).len());
+            let Some(name) = next else { break };
+            let route = route_to(&game, &name);
+            walk_route(&mut game, &route);
+            let stages = game
+                .subnet
+                .as_ref()
+                .unwrap()
+                .servers
+                .iter()
+                .find_map(|s| {
+                    if s.name == name {
+                        s.vault.as_ref().map(|v| v.stages_total)
+                    } else {
+                        None
+                    }
+                })
+                .expect("vault stages");
+            for _ in 0..stages {
+                game.breach();
+            }
+            game.drain();
+        }
+        assert_eq!(game.credits, 1200);
         let trace = game.subnet.as_ref().unwrap().trace;
         assert!(trace < TRACE_MAX, "full clear hit {trace}% trace");
-        assert!(trace >= 80, "full clear too cheap at {trace}% trace");
     }
+
+    // --- Slice 01.4: seeds ---
+
+    #[test]
+    fn dive_with_a_seed_replays_the_same_subnet() {
+        let mut a = Game::new();
+        a.dive(None, Some(42));
+        let names_a: Vec<_> = a
+            .subnet
+            .as_ref()
+            .unwrap()
+            .servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        let mut b = Game::new();
+        b.dive(None, Some(42));
+        let names_b: Vec<_> = b
+            .subnet
+            .as_ref()
+            .unwrap()
+            .servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_eq!(names_a, names_b);
+        let mut c = Game::new();
+        c.dive(None, Some(43));
+        let names_c: Vec<_> = c
+            .subnet
+            .as_ref()
+            .unwrap()
+            .servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        assert_ne!(names_a, names_c);
+    }
+
+    #[test]
+    fn seed_status_reports_the_current_seed() {
+        let mut game = Game::new();
+        assert!(game
+            .seed_status()
+            .iter()
+            .any(|l| l.contains("no dive active")));
+        game.dive(None, Some(42));
+        let lines = game.seed_status();
+        assert!(lines.iter().any(|l| l.contains("seed 42")));
+        assert!(lines.iter().any(|l| l.contains("replays it")));
+    }
+
 }
