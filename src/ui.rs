@@ -44,10 +44,14 @@ fn render_pane(frame: &mut Frame, app: &mut App, id: u32, rect: Rect) {
         return;
     };
     let focused = id == app.layout.focused;
-    let title = if content.is_implemented() {
-        format!(" {} #{} ", content.name(), id)
-    } else {
-        format!(" {} #{} (stub) ", content.name(), id)
+    let title = match content {
+        // The editor shows its filename (and `*` when dirty).
+        PaneContent::Editor => match app.editors.get(&id) {
+            Some(ed) => format!(" {} #{} ", ed.title(), id),
+            None => format!(" {} #{} ", content.name(), id),
+        },
+        _ if content.is_implemented() => format!(" {} #{} ", content.name(), id),
+        _ => format!(" {} #{} (stub) ", content.name(), id),
     };
     let border_style = if focused {
         Style::default().fg(Color::Yellow)
@@ -70,11 +74,7 @@ fn render_pane(frame: &mut Frame, app: &mut App, id: u32, rect: Rect) {
             let para = Paragraph::new(text).wrap(Wrap { trim: true });
             frame.render_widget(para, inner);
         }
-        PaneContent::Editor => {
-            let text = "EDITOR — in-game code editor.\n\nNot yet built. Script writing arrives with\nslice 01.6 (Write and run scripts).";
-            let para = Paragraph::new(text).wrap(Wrap { trim: true });
-            frame.render_widget(para, inner);
-        }
+        PaneContent::Editor => render_editor(frame, app, id, inner, focused),
     }
 }
 
@@ -139,4 +139,54 @@ fn render_log(frame: &mut Frame, app: &App, id: u32, inner: Rect) {
         .collect();
     let para = Paragraph::new(lines);
     frame.render_widget(para, inner);
+}
+
+fn render_editor(frame: &mut Frame, app: &App, id: u32, inner: Rect, focused: bool) {
+    let Some(ed) = app.editors.get(&id) else {
+        return;
+    };
+    if inner.height == 0 {
+        return;
+    }
+    // The last row is the message line (or the key hints when there is
+    // no message); the buffer takes the rest.
+    let body_rows = inner.height.saturating_sub(1) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, text) in ed
+        .lines
+        .iter()
+        .enumerate()
+        .skip(ed.scroll)
+        .take(body_rows)
+    {
+        let num = format!("{:>3} ", i + 1);
+        lines.push(Line::from(vec![
+            Span::styled(num, Style::default().fg(Color::DarkGray)),
+            Span::raw(text.as_str()),
+        ]));
+    }
+    let footer = match &ed.message {
+        Some(msg) => Line::from(Span::styled(
+            msg.as_str(),
+            Style::default().fg(Color::Green),
+        )),
+        None => Line::from(Span::styled(
+            "type to edit · Ctrl-S save · Ctrl-E check · Ctrl-W t cycle",
+            Style::default().fg(Color::DarkGray),
+        )),
+    };
+    lines.push(footer);
+    let para = Paragraph::new(lines);
+    frame.render_widget(para, inner);
+    if focused && ed.cursor_row >= ed.scroll {
+        // Gutter is 4 columns wide ("NNN ").
+        let cursor_x = inner
+            .x
+            .saturating_add(4)
+            .saturating_add(ed.cursor_col as u16);
+        let cursor_y = inner.y + (ed.cursor_row - ed.scroll) as u16;
+        if cursor_y < inner.y + inner.height {
+            frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+        }
+    }
 }

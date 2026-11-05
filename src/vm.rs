@@ -189,7 +189,9 @@ impl Kind {
 
 /// Builtins a program can call. The VM dispatches them to the [`Host`];
 /// the names are the Pipe stage names, so a Pipe program reads like the
-/// bytecode it compiles to.
+/// bytecode it compiles to. `Breach` and `Drain` are actions (slice
+/// 01.6): they act on the current server's vault, so unlike the other
+/// builtins they change the world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Servers,
@@ -201,6 +203,8 @@ pub enum Builtin {
     Count,
     Take,
     Sort,
+    Breach,
+    Drain,
 }
 
 impl Builtin {
@@ -215,6 +219,8 @@ impl Builtin {
             Builtin::Count => "count",
             Builtin::Take => "take",
             Builtin::Sort => "sort",
+            Builtin::Breach => "breach",
+            Builtin::Drain => "drain",
         }
     }
 }
@@ -395,7 +401,9 @@ impl Vm {
                     if y == 0 {
                         return Err(VmError::DivByZero);
                     }
-                    *self.reg_mut(*dst)? = Value::Int(x / y);
+                    // Wrapping, like Add/Sub/Mul: i64::MIN / -1 would
+                    // otherwise panic in a debug build.
+                    *self.reg_mut(*dst)? = Value::Int(x.wrapping_div(y));
                     pc += 1;
                 }
                 Op::Mod { dst, a, b } => {
@@ -403,7 +411,7 @@ impl Vm {
                     if y == 0 {
                         return Err(VmError::DivByZero);
                     }
-                    *self.reg_mut(*dst)? = Value::Int(x % y);
+                    *self.reg_mut(*dst)? = Value::Int(x.wrapping_rem(y));
                     pc += 1;
                 }
                 Op::Eq { dst, a, b } => {
@@ -632,6 +640,36 @@ mod tests {
         let mut vm = Vm::new();
         let mut host = NoHost;
         assert_eq!(vm.run(&p, &mut host), Err(VmError::DivByZero));
+    }
+
+    #[test]
+    fn div_and_mod_wrap_at_the_extreme_instead_of_panicking() {
+        // i64::MIN / -1 overflows a plain division and panics in a
+        // debug build; the VM wraps like its other arithmetic.
+        let p = prog(
+            vec![
+                Op::LoadConst { dst: 0, const_idx: 0 },
+                Op::LoadConst { dst: 1, const_idx: 1 },
+                Op::Div { dst: 2, a: 0, b: 1 },
+                Op::Mod { dst: 3, a: 0, b: 1 },
+                Op::Return { src: 2 },
+            ],
+            vec![Value::Int(i64::MIN), Value::Int(-1)],
+        );
+        let out = run_ok(&p);
+        assert_eq!(out.value, Value::Int(i64::MIN));
+        // The remainder lands in r3.
+        let p = prog(
+            vec![
+                Op::LoadConst { dst: 0, const_idx: 0 },
+                Op::LoadConst { dst: 1, const_idx: 1 },
+                Op::Mod { dst: 2, a: 0, b: 1 },
+                Op::Return { src: 2 },
+            ],
+            vec![Value::Int(i64::MIN), Value::Int(-1)],
+        );
+        let out = run_ok(&p);
+        assert_eq!(out.value, Value::Int(0));
     }
 
     #[test]
