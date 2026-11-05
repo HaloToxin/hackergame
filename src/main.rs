@@ -1,0 +1,81 @@
+//! hackergame client — boots straight into a tiling terminal, no menus.
+//!
+//! Slice 01.1: boot and panes (issues #1, #2, #3, #5, #6, #7).
+
+mod app;
+mod layout;
+mod logpane;
+mod persist;
+mod shell;
+mod ui;
+
+use std::io;
+use std::time::Duration;
+
+use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+
+use app::App;
+use layout::Layout;
+
+fn main() -> io::Result<()> {
+    let (layout, boot_note) = match persist::load() {
+        Ok(Some(layout)) => (layout, None),
+        Ok(None) => (Layout::default_dashboard(), None),
+        Err(e) => (
+            Layout::default_dashboard(),
+            Some(format!("[warn] saved layout unreadable ({e}); started fresh")),
+        ),
+    };
+    let mut app = App::new(layout);
+    if let Some(note) = boot_note {
+        app.announce(&note);
+    }
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let result = run(&mut terminal, &mut app);
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        return Err(e);
+    }
+    match persist::save(&app.layout) {
+        Ok(()) => println!("layout saved to {}", persist::layout_path().display()),
+        Err(e) => eprintln!("warning: could not save layout: {e}"),
+    }
+    Ok(())
+}
+
+fn run(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+) -> io::Result<()> {
+    loop {
+        terminal.draw(|frame| ui::render(frame, app))?;
+        if app.should_quit {
+            break;
+        }
+        if event::poll(Duration::from_millis(250))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    app.handle_key(key);
+                }
+            }
+        }
+    }
+    Ok(())
+}

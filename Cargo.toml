@@ -1,0 +1,12 @@
+[package]
+name = "hackergame"
+version = "0.1.0"
+edition = "2021"
+description = "hackergame — persistent multiplayer systems-programming & cyber-archaeology sim (terminal client)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+ratatui = "0.29"
+crossterm = "0.28"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
