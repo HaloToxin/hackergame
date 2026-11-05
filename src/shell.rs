@@ -50,8 +50,9 @@ impl ShellState {
     }
 
     /// Run a local built-in command (help/echo/clear). Dive commands
-    /// (`dive`, `scan`, `cd`, `home`, `keys`, `where`) are handled by the
-    /// app, which owns the game state.
+    /// (`dive`, `scan`, `cd`, `home`, `keys`, `where`, `breach`, `drain`,
+    /// `vault`, `trace`, `balance`, `uptime`) are handled by the app,
+    /// which owns the game state.
     pub fn execute_local(&mut self, cmd: &str) {
         let mut parts = cmd.split_whitespace();
         let Some(head) = parts.next() else {
@@ -71,6 +72,12 @@ impl ShellState {
                 self.lines.push("  home            jack out to the homelab".to_string());
                 self.lines.push("  keys            list routing keys held".to_string());
                 self.lines.push("  where           show where you are".to_string());
+                self.lines.push("  breach          crack one stage of this server's lock".to_string());
+                self.lines.push("  drain           drain this server's open vault".to_string());
+                self.lines.push("  vault           show this server's vault and lock".to_string());
+                self.lines.push("  trace           show the subnet's Trace Threshold".to_string());
+                self.lines.push("  balance         show your wallet balance".to_string());
+                self.lines.push("  uptime          estimate the time left in the dive".to_string());
                 self.lines.push(
                     "  (cycle a pane to 'map' with Ctrl-W t to see the subnet)".to_string(),
                 );
