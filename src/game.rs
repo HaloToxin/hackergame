@@ -790,6 +790,22 @@ mod tests {
     }
 
     #[test]
+    fn a_breach_that_hits_full_trace_does_not_invite_a_drain() {
+        let mut game = Game::new();
+        game.dive(None, Some(42));
+        let subnet = game.subnet.as_mut().unwrap();
+        let vault = subnet.servers.iter().position(|s| s.vault.is_some()).unwrap();
+        subnet.current = vault;
+        let v = subnet.servers[vault].vault.as_mut().unwrap();
+        v.stages_cracked = v.stages_total - 1;
+        subnet.trace = TRACE_MAX - TRACE_BREACH;
+        let out = game.breach();
+        assert!(out[0].contains("tripped every alarm"), "{out:?}");
+        assert!(!out[0].contains("drained now"));
+        assert!(!game.tick(Instant::now()).is_empty(), "the subnet collapses");
+    }
+
+    #[test]
     fn breach_and_drain_a_vault_pay_the_wallet() {
         let mut game = Game::new();
         game.dive(None, None);
@@ -1030,23 +1046,6 @@ mod tests {
         let lines = game.seed_status();
         assert!(lines.iter().any(|l| l.contains("seed 42")));
         assert!(lines.iter().any(|l| l.contains("replays it")));
-    }
-
-
-    #[test]
-    fn a_breach_that_hits_full_trace_does_not_invite_a_drain() {
-        let mut game = Game::new();
-        game.dive(None, Some(42));
-        let subnet = game.subnet.as_mut().unwrap();
-        let vault = subnet.servers.iter().position(|s| s.vault.is_some()).unwrap();
-        subnet.current = vault;
-        let v = subnet.servers[vault].vault.as_mut().unwrap();
-        v.stages_cracked = v.stages_total - 1;
-        subnet.trace = TRACE_MAX - TRACE_BREACH;
-        let out = game.breach();
-        assert!(out[0].contains("tripped every alarm"), "{out:?}");
-        assert!(!out[0].contains("drained now"));
-        assert!(!game.tick(Instant::now()).is_empty(), "the subnet collapses");
     }
 
 }
