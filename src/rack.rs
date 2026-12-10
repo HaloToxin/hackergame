@@ -111,7 +111,7 @@ pub const CATALOG: &[Item] = &[
     },
     Item {
         supply_w: 500,
-        ..item("psu-500", "500 W PSU", Kind::Psu, 300)
+        ..item("psu-500", "500 W PSU", Kind::Psu, 250)
     },
     Item {
         supply_w: 1_000,
@@ -120,7 +120,7 @@ pub const CATALOG: &[Item] = &[
     Item {
         cooling: 2,
         draw_w: 20,
-        ..item("fan-wall", "Fan wall", Kind::Cooling, 200)
+        ..item("fan-wall", "Fan wall", Kind::Cooling, 150)
     },
 ];
 
@@ -457,4 +457,12 @@ mod tests {
         assert_eq!(fmt_credits(2_000), "2,000");
         assert_eq!(fmt_credits(1_234_567), "1,234,567");
     }
+
+    #[test]
+    fn any_single_vault_buys_something() {
+        let smallest_vault = crate::gen::VAULT_SPECS.iter().map(|&(_, c)| c).min().unwrap();
+        let cheapest = CATALOG.iter().filter(|i| i.in_shop()).map(|i| i.price).min().unwrap();
+        assert!(cheapest <= smallest_vault, "{cheapest} > {smallest_vault}");
+    }
+
 }

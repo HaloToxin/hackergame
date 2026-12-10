@@ -26,9 +26,9 @@ hardware goes to storage; `install <id> [slot]` puts it in the rack and
 | `blade-d4` | Dense blade | 4 Compute, 200 W | 1,100 |
 | `tensor-s1` | Salvage tensor card | 1 Sandbox, 150 W | 700 |
 | `tensor-l3` | Lab tensor card | 3 Sandbox, 300 W | 2,000 |
-| `psu-500` | 500 W PSU | +500 W supply | 300 |
+| `psu-500` | 500 W PSU | +500 W supply | 250 |
 | `psu-1k` | 1 kW PSU | +1,000 W supply | 900 |
-| `fan-wall` | Fan wall | 2 Cooling, 20 W | 200 |
+| `fan-wall` | Fan wall | 2 Cooling, 20 W | 150 |
 
 Power is enforced now: an install that would draw more than the PSUs
 supply is refused, and so is pulling a PSU the rest of the rack needs.
@@ -37,6 +37,10 @@ task duration (slice 02.4), Compute feeds daemons and scripts and heat
 and cooling matter once power and cooling arrive (milestone 03). The
 rack and storage are part of the save; an older save loads with the
 starter rack. There is no selling hardware back yet.
+
+Prices are set against vault payouts (150 to 500 credits; 1,200 for a
+full clear): any single vault buys something, one more vault buys the
+bigger PSU, and the top gear takes several dives.
 
 ### Slice 01.7: tutorial and persistence
 
