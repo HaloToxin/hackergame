@@ -45,8 +45,8 @@ you've saved, `run <name>` compiles and runs one, `compile <name>`
 compiles one without running anything — compiling is safe anywhere, it
 never touches the dive or the network, so the homelab is the right place
 to build tools. Scripts live in `$HACKERGAME_SCRIPTS_DIR` if set,
-otherwise `$XDG_CONFIG_HOME/hackergame/scripts` (or
-`$HOME/.config/hackergame/scripts`). `manual` prints the starter manual:
+otherwise `scripts` in the config folder (see [Where files
+live](#where-files-live)). `manual` prints the starter manual:
 sources, transforms, actions, and examples.
 
 Acting on the world by script arrives in this slice: `breach` and `drain`
@@ -217,13 +217,26 @@ Undiscovered servers are hidden. The header line carries the subnet's
 seed and the current Trace level. With no subnet open it tells you to
 `dive` first.
 
+## Where files live
+
+The layout, save and scripts all live under one config folder,
+`<config>/hackergame/`, where `<config>` is:
+
+- `$XDG_CONFIG_HOME` if set, otherwise
+- on Windows, `%APPDATA%` (e.g. `C:\Users\you\AppData\Roaming`), otherwise
+- `$HOME/.config`.
+
+On Windows `%APPDATA%` wins over `HOME`, so the game finds the same
+files whether it's started from Explorer (which doesn't set `HOME`) or
+from a shell that does. Each file can also be pointed elsewhere with
+its own environment variable, below.
+
 ## Layout file
 
 The pane tree (structure, sizes, content types, focus) is saved as JSON to:
 
 - `$HACKERGAME_LAYOUT_FILE` if set, otherwise
-- `$XDG_CONFIG_HOME/hackergame/layout.json`, or
-- `$HOME/.config/hackergame/layout.json`
+- `<config>/hackergame/layout.json` (see [Where files live](#where-files-live))
 
 Delete the file to start from the default layout (shell left, log right).
 A corrupt layout file is ignored with a warning and the default layout is
@@ -234,8 +247,7 @@ used instead.
 Scripts are saved as `<name>.pipe` files under:
 
 - `$HACKERGAME_SCRIPTS_DIR` if set, otherwise
-- `$XDG_CONFIG_HOME/hackergame/scripts`, or
-- `$HOME/.config/hackergame/scripts`
+- `<config>/hackergame/scripts` (see [Where files live](#where-files-live))
 
 Names are normalized: surrounding whitespace is trimmed, `.pipe` is
 appended if missing, and names containing `/`, `\`, or `..` are refused.
@@ -248,8 +260,7 @@ The game — routing keys, wallet credits, the open and parked subnets,
 tutorial progress — is saved as versioned JSON to:
 
 - `$HACKERGAME_SAVE_FILE` if set, otherwise
-- `$XDG_CONFIG_HOME/hackergame/save.json`, or
-- `$HOME/.config/hackergame/save.json`
+- `<config>/hackergame/save.json` (see [Where files live](#where-files-live))
 
 The client saves on exit and loads on launch; `save` writes it now.
 A subnet is stored as its seed plus what changed (position, discovery,

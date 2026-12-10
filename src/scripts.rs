@@ -2,8 +2,8 @@
 //! issues #105, #106).
 //!
 //! Scripts live as plain text files in the homelab's scripts
-//! directory: `$XDG_CONFIG_HOME/hackergame/scripts/` (or
-//! `$HOME/.config/hackergame/scripts/`), overridable with
+//! directory: `<config>/hackergame/scripts/` (see
+//! `crate::persist::config_base`), overridable with
 //! `$HACKERGAME_SCRIPTS_DIR` (used by tests). A script is one Pipe
 //! program, one file, named `<name>.pipe`. Names are sanitized — no
 //! path separators, no `..` — so a script name can never escape the
