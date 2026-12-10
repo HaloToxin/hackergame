@@ -85,6 +85,7 @@ impl ShellState {
                 self.lines.push("  run <name>      compile and run a saved script".to_string());
                 self.lines.push("  compile <name>  compile a script without running it".to_string());
                 self.lines.push("  manual          the starter manual for Pipe".to_string());
+                self.lines.push("  shard-lab [seed|stop]  (dev) run a shard live in the sandbox pane".to_string());
                 self.lines.push("  save            save wallet, keys, dive, and tutorial progress".to_string());
                 self.lines.push("  tutorial [skip|restart]  show the current tutorial step".to_string());
                 self.lines.push(

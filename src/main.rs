@@ -15,8 +15,10 @@
 
 mod app;
 mod editor;
+mod features;
 mod game;
 mod gen;
+mod lab;
 mod layout;
 mod logpane;
 mod manual;
@@ -25,8 +27,11 @@ mod pipe;
 mod rng;
 mod save;
 mod scripts;
+mod shard;
+mod shardgen;
 mod shell;
 mod subnet;
+mod ticker;
 mod tutorial;
 mod ui;
 mod vm;
@@ -135,18 +140,22 @@ fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> io::Result<()> {
+    // Slice 02.2: the simulation steps at a fixed rate between key
+    // presses; the loop sleeps in `poll` until the next tick is due.
+    let mut ticker = ticker::Ticker::new(Instant::now());
     loop {
         terminal.draw(|frame| ui::render(frame, app))?;
         if app.should_quit {
             break;
         }
-        if event::poll(Duration::from_millis(250))? {
+        if event::poll(ticker.until_next(Instant::now()).min(Duration::from_millis(250)))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind == KeyEventKind::Press {
                     app.handle_key(key);
                 }
             }
         }
+        app.on_ticks(ticker.due(Instant::now()));
     }
     Ok(())
 }

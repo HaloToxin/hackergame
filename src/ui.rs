@@ -51,6 +51,7 @@ fn render_pane(frame: &mut Frame, app: &mut App, id: u32, rect: Rect) {
             None => format!(" {} #{} ", content.name(), id),
         },
         _ if content.is_implemented() => format!(" {} #{} ", content.name(), id),
+        PaneContent::Sandbox if app.lab.is_some() => format!(" {} #{} (shard lab) ", content.name(), id),
         _ => format!(" {} #{} (stub) ", content.name(), id),
     };
     let border_style = if focused {
@@ -69,8 +70,13 @@ fn render_pane(frame: &mut Frame, app: &mut App, id: u32, rect: Rect) {
         PaneContent::Shell => render_shell(frame, app, id, inner, focused),
         PaneContent::Log => render_log(frame, app, id, inner),
         PaneContent::Map => render_map(frame, app, inner),
+        PaneContent::Sandbox if app.lab.is_some() => {
+            let lab = app.lab.as_ref().unwrap();
+            let rows = lab.view(inner.height as usize, inner.width as usize);
+            frame.render_widget(Paragraph::new(rows.join("\n")), inner);
+        }
         PaneContent::Sandbox => {
-            let text = "SANDBOX — Faraday cage for captured AI shards.\n\nNot yet built. The shard engine arrives with\nmilestone 02 (Home and the cagebox).";
+            let text = "SANDBOX — Faraday cage for captured AI shards.\n\nNot yet built: loading shards arrives in slice 02.4.\n\n`shard-lab` previews the shard engine here.";
             let para = Paragraph::new(text).wrap(Wrap { trim: true });
             frame.render_widget(para, inner);
         }

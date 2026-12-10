@@ -123,6 +123,41 @@ skip` dismisses it, `tutorial restart` runs it again from the top.
 Tutorial progress is part of the save, so quitting mid-tutorial
 resumes where you left off.
 
+## Shard engine — slice 02.2
+
+The engine behind captured AI shards exists, ahead of the sandbox that
+will run them (slice 02.4). A shard is a weighted directed graph of 64 to
+512 latent features (`src/shard.rs`). About a quarter of its nodes carry
+named features drawn from a pool of 40 (`src/features.rs`: task skills
+like `cipher_algebra`, corporate residue like `slogan_loop`, harmless
+quirks like `tide_obsession`, crash damage like `shutdown_fear`, and
+dangerous ones like `hypervisor_escape`, flagged for the probe in
+milestone 05). The rest are dark: the probe can't name them.
+
+- **Generation** (`src/shardgen.rs`): the same seed always builds the
+  same shard. Every node has 14 weighted out-edges, about 60% excitatory
+  and 40% inhibitory, so activation both spreads and gets crowded out.
+- **Ticking:** each tick, activation flows along the edges, task input
+  feeds the entry nodes, seeded noise is added, and each node passes the
+  result through a threshold and a soft squash (`x / (1 + x)`). The noise
+  is a hash of seed, tick and node, and the math uses no `exp` or `tanh`,
+  so a run is reproducible bit for bit.
+- **Storage:** a compact binary form, 62 bytes per node: about 4 KB for 64
+  nodes and 32 KB for 512. Malformed data is rejected, never half-loaded.
+- **Text:** the shard speaks in phrases from its most active named
+  features. A feature near full activation repeats itself obsessively,
+  and when dark features drown out the named ones the text comes through
+  as static.
+- **Tick rate:** the client now runs a 10 Hz simulation clock between
+  key presses (`src/ticker.rs`); a slow frame catches up, a long stall
+  skips ahead.
+
+`shard-lab [seed]` is a developer preview: it runs a generated shard live
+in the sandbox pane, showing the six loudest named features as bars
+(dangerous ones marked `!!`), one blind-spot line for the dark ones, and
+the text stream. `shard-lab stop` ends it. It doesn't touch the game or
+the save.
+
 ## Build and run
 
 ```sh
@@ -182,6 +217,7 @@ Inside a focused **shell** pane, type to enter commands; `Enter` runs them,
 | `run <name>` | Compile and run a saved script |
 | `compile <name>` | Compile a script without running it |
 | `manual` | Print the starter manual for Pipe |
+| `shard-lab [seed\|stop]` | (dev) Run a generated shard live in the sandbox pane |
 | `save` | Save wallet, keys, dive, and tutorial progress now |
 | `tutorial [skip\|restart]` | Show the current tutorial step |
 
