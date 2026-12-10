@@ -722,6 +722,36 @@ sandbox.
 
 ---
 
+## Proposed — Program view (no milestone yet)
+
+Proposed, not agreed: no GitHub milestone, issues or slice labels exist
+for these yet, and they are not counted below. The direction is recorded
+in [docs/design/program-view.md](docs/design/program-view.md), with its
+open questions. If accepted, steps 1 to 3 would form a small milestone
+after M30 (02); the later steps fold into existing slices.
+
+### P.1 Run traces
+Goal: the VM records each step of a run (instruction, registers, fuel,
+noise). No visible change; it unlocks the view, replays and stepping.
+
+### P.2 Program view pane
+Goal: a new pane type replays a run's trace on the subnet map in
+characters, watch-only.
+- Depends on: P.1.
+
+### P.3 Live view
+Goal: the program view follows a run as it happens, showing fuel, noise
+and Trace per unit.
+- Depends on: P.2.
+
+### Later steps (fold into existing slices)
+- **IDE stepping:** step a script against a seed in the homelab, linked to
+  the program view. Suggested home: 09.1.
+- **Listening programs:** a listen primitive, the analyzer's *listens*
+  flag, and hijack risk (#45). Suggested home: 09.2 (Hex) and 10.
+- **GUI window:** a 2D window, only if the terminal view proves fun.
+  Separate from the 3D world.
+
 ## Slice counts
 
 | Milestone | Issues | Slices |
