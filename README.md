@@ -9,7 +9,36 @@ conventional code cannot.
 This repository is the native terminal client (Rust + ratatui + crossterm).
 The game is built slice by slice; see [SLICES.md](SLICES.md) for the plan.
 
-## Status — slice 01.7: tutorial and persistence
+## Status — slice 02.1: rack hardware
+
+The homelab has a hardware rack. `rack` shows its six slots, what's
+installed, and the totals: power drawn against power supplied, Compute,
+Sandbox speed, heat, and cooling. Every homelab starts with a scrap PSU
+(300 W) and a junk blade (1 Compute, 80 W). `shop` lists hardware for
+sale and `buy <id>` spends wallet credits on it — the shop is in the
+terminal, so buying works from anywhere, mid-dive included. Bought
+hardware goes to storage; `install <id> [slot]` puts it in the rack and
+`uninstall <slot>` pulls it back into storage, both at the homelab only.
+
+| id | Item | Stats | Price |
+| -- | ---- | ----- | ----- |
+| `blade-r2` | Refurb blade | 2 Compute, 120 W | 400 |
+| `blade-d4` | Dense blade | 4 Compute, 200 W | 1,100 |
+| `tensor-s1` | Salvage tensor card | 1 Sandbox, 150 W | 700 |
+| `tensor-l3` | Lab tensor card | 3 Sandbox, 300 W | 2,000 |
+| `psu-500` | 500 W PSU | +500 W supply | 300 |
+| `psu-1k` | 1 kW PSU | +1,000 W supply | 900 |
+| `fan-wall` | Fan wall | 2 Cooling, 20 W | 200 |
+
+Power is enforced now: an install that would draw more than the PSUs
+supply is refused, and so is pulling a PSU the rest of the rack needs.
+The other stats are shown now and used later — Sandbox speed sets shard
+task duration (slice 02.4), Compute feeds daemons and scripts and heat
+and cooling matter once power and cooling arrive (milestone 03). The
+rack and storage are part of the save; an older save loads with the
+starter rack. There is no selling hardware back yet.
+
+### Slice 01.7: tutorial and persistence
 
 The client boots straight into a tiling terminal. You can split, resize,
 close, and refocus panes, choose what each pane shows, and your layout is
@@ -176,6 +205,11 @@ Inside a focused **shell** pane, type to enter commands; `Enter` runs them,
 | `trace` | Show the subnet's global Trace Threshold |
 | `balance` | Show your wallet balance |
 | `uptime` | Estimate the time left in the dive (an estimate, not a countdown) |
+| `rack` | Show the hardware rack, its totals, and storage |
+| `shop` | List hardware for sale |
+| `buy <id>` | Buy hardware into storage (works anywhere) |
+| `install <id> [slot]` | Install hardware from storage into a rack slot (homelab only) |
+| `uninstall <slot>` | Pull hardware from a slot back into storage (homelab only) |
 | `pipe <program>` | Run a Pipe program — e.g. `pipe servers \| grep db \| count` |
 | `edit <name>` | Open a script in the editor pane (creates it if new) |
 | `scripts` | List saved scripts |
@@ -245,7 +279,7 @@ read the saved file.
 ## Save file
 
 The game — routing keys, wallet credits, the open and parked subnets,
-tutorial progress — is saved as versioned JSON to:
+tutorial progress, the rack and storage — is saved as versioned JSON to:
 
 - `$HACKERGAME_SAVE_FILE` if set, otherwise
 - `$XDG_CONFIG_HOME/hackergame/save.json`, or

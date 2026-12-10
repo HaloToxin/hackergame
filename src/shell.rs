@@ -79,6 +79,11 @@ impl ShellState {
                 self.lines.push("  trace           show the subnet's Trace Threshold".to_string());
                 self.lines.push("  balance         show your wallet balance".to_string());
                 self.lines.push("  uptime          estimate the time left in the dive".to_string());
+                self.lines.push("  rack            show your hardware rack and storage".to_string());
+                self.lines.push("  shop            list hardware for sale".to_string());
+                self.lines.push("  buy <id>        buy hardware into storage".to_string());
+                self.lines.push("  install <id> [slot]  install hardware from storage (homelab)".to_string());
+                self.lines.push("  uninstall <slot>  pull hardware back into storage (homelab)".to_string());
                 self.lines.push("  pipe <program>  run a Pipe program — e.g. pipe servers | count".to_string());
                 self.lines.push("  edit <name>     open a script in the editor (Ctrl-S saves)".to_string());
                 self.lines.push("  scripts         list saved scripts".to_string());

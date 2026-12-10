@@ -22,6 +22,7 @@ mod logpane;
 mod manual;
 mod persist;
 mod pipe;
+mod rack;
 mod rng;
 mod save;
 mod scripts;
