@@ -20,9 +20,15 @@
 //! subnet (see `crate::gen`). A dive with no seed gets one from the
 //! clock, so every dive is different; `dive [key] [seed]` replays the
 //! subnet that seed generates, and `seed` shows the current dive's seed.
+//!
+//! Slice 02.1 (issues #17, #18, #279): the homelab has a hardware rack
+//! (see `crate::rack`). `shop` and `buy` work from anywhere — the shop
+//! is in the terminal — and bought hardware goes to storage; `install`
+//! and `uninstall` only work at the homelab, where the rack is.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::rack::{self, Rack};
 use crate::subnet::{Breach, Drain, Subnet, TRACE_BREACH, TRACE_DRAIN, TRACE_MOVE, TRACE_SCAN};
 
 /// The starter key: decrypted, low-tier, enough to open the seeded subnet.
@@ -111,6 +117,8 @@ pub struct Game {
     /// Fresh dives opened this session: mixed into the clock when a
     /// new seed is derived, so two dives never share a seed.
     pub dives: u64,
+    /// The homelab hardware rack and storage (slice 02.1).
+    pub rack: Rack,
 }
 
 /// A fresh seed for a new dive: the wall clock mixed with a
@@ -133,6 +141,7 @@ impl Game {
             subnet: None,
             parked: None,
             dives: 0,
+            rack: Rack::starter(),
         }
     }
 
@@ -493,6 +502,60 @@ impl Game {
                 lines
             }
         }
+    }
+
+    // --- Rack and shop (slice 02.1: issues #17, #18, #279) ---
+
+    /// Show the rack, its totals, and storage (#17).
+    pub fn rack_status(&self) -> Vec<String> {
+        self.rack.status_lines()
+    }
+
+    /// List the hardware for sale (#279).
+    pub fn shop(&self) -> Vec<String> {
+        rack::shop_lines(self.credits)
+    }
+
+    /// Buy hardware with credits (#279). Works anywhere: the shop is in
+    /// the terminal. The item goes to storage, ready to install.
+    pub fn buy(&mut self, id: &str) -> Vec<String> {
+        let Some(item) = rack::find(id).filter(|i| i.in_shop()) else {
+            return vec![format!("the shop doesn't sell {id} — 'shop' lists what it does")];
+        };
+        if self.credits < item.price {
+            return vec![format!(
+                "{} costs {} credits — you have {}",
+                item.id,
+                rack::fmt_credits(item.price),
+                rack::fmt_credits(self.credits)
+            )];
+        }
+        self.credits -= item.price;
+        self.rack.storage.push(item);
+        vec![format!(
+            "bought {} ({}) for {} credits — it's in storage; 'install {}' at the homelab. wallet: {} credits",
+            item.name,
+            item.id,
+            rack::fmt_credits(item.price),
+            item.id,
+            rack::fmt_credits(self.credits)
+        )]
+    }
+
+    /// Install hardware from storage into a rack slot (#18). Homelab only.
+    pub fn install(&mut self, id: &str, slot: Option<usize>) -> Vec<String> {
+        if !self.at_homelab() {
+            return vec!["the rack is at the homelab — 'home' first".to_string()];
+        }
+        vec![self.rack.install(id, slot).unwrap_or_else(|e| e)]
+    }
+
+    /// Pull hardware from a rack slot back into storage. Homelab only.
+    pub fn uninstall(&mut self, slot: usize) -> Vec<String> {
+        if !self.at_homelab() {
+            return vec!["the rack is at the homelab — 'home' first".to_string()];
+        }
+        vec![self.rack.uninstall(slot).unwrap_or_else(|e| e)]
     }
 
     // --- Collapse (issues #31, #34, #35) ---
@@ -1046,6 +1109,51 @@ mod tests {
         let lines = game.seed_status();
         assert!(lines.iter().any(|l| l.contains("seed 42")));
         assert!(lines.iter().any(|l| l.contains("replays it")));
+    }
+
+
+    // --- Slice 02.1: rack and shop ---
+
+    #[test]
+    fn buy_spends_credits_and_fills_storage() {
+        let mut game = Game::new();
+        game.credits = 1_200;
+        let out = game.buy("blade-r2");
+        assert!(out[0].starts_with("bought Refurb blade"), "{out:?}");
+        assert_eq!(game.credits, 800);
+        assert_eq!(game.rack.storage[0].id, "blade-r2");
+    }
+
+    #[test]
+    fn buy_refuses_without_enough_credits() {
+        let mut game = Game::new();
+        game.credits = 399;
+        let out = game.buy("blade-r2");
+        assert!(out[0].contains("costs 400 credits — you have 399"), "{out:?}");
+        assert_eq!(game.credits, 399);
+        assert!(game.rack.storage.is_empty());
+    }
+
+    #[test]
+    fn buy_refuses_starter_and_unknown_hardware() {
+        let mut game = Game::new();
+        game.credits = 10_000;
+        assert!(game.buy("blade-j1")[0].contains("doesn't sell"));
+        assert!(game.buy("toaster")[0].contains("doesn't sell"));
+        assert_eq!(game.credits, 10_000);
+    }
+
+    #[test]
+    fn buy_works_mid_dive_but_install_waits_for_the_homelab() {
+        let mut game = Game::new();
+        game.credits = 400;
+        game.dive(None, Some(42));
+        assert!(game.buy("blade-r2")[0].starts_with("bought"));
+        assert!(game.install("blade-r2", None)[0].contains("'home' first"));
+        assert!(game.uninstall(2)[0].contains("'home' first"));
+        game.home();
+        assert!(game.install("blade-r2", None)[0].starts_with("installed"));
+        assert_eq!(game.rack.totals().compute, 3);
     }
 
 }

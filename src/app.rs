@@ -266,6 +266,45 @@ impl App {
             "trace" => (self.game.trace_status(), None),
             "balance" => (self.game.balance(), None),
             "uptime" => (self.game.uptime(Instant::now()), None),
+            // --- Slice 02.1: rack and shop ---
+            "rack" => (self.game.rack_status(), None),
+            "shop" => (self.game.shop(), None),
+            "buy" => {
+                let out = match args.first() {
+                    Some(id) => self.game.buy(id),
+                    None => vec!["usage: buy <id> — 'shop' lists what's for sale".to_string()],
+                };
+                let log = out
+                    .first()
+                    .filter(|l| l.starts_with("bought "))
+                    .map(|l| format!("[shop] {}", l.split(" — ").next().unwrap_or(l)));
+                (out, log)
+            }
+            "install" => {
+                let slot = args.get(1).map(|s| s.parse::<usize>());
+                let out = match (args.first(), slot) {
+                    (None, _) | (_, Some(Err(_))) => {
+                        vec!["usage: install <id> [slot] — the slot is a number, 1 to 6".to_string()]
+                    }
+                    (Some(id), slot) => self.game.install(id, slot.map(|s| s.unwrap())),
+                };
+                let log = out
+                    .first()
+                    .filter(|l| l.starts_with("installed "))
+                    .map(|l| format!("[rack] {l}"));
+                (out, log)
+            }
+            "uninstall" => {
+                let out = match args.first().map(|s| s.parse::<usize>()) {
+                    Some(Ok(slot)) => self.game.uninstall(slot),
+                    _ => vec!["usage: uninstall <slot> — the slot is a number, 1 to 6".to_string()],
+                };
+                let log = out
+                    .first()
+                    .filter(|l| l.starts_with("pulled "))
+                    .map(|l| format!("[rack] {l}"));
+                (out, log)
+            }
             "pipe" => {
                 let src = cmd["pipe".len()..].trim();
                 if src.is_empty() {
@@ -1292,4 +1331,45 @@ mod tests {
         app.restore_game(game, TutorialState::new());
         assert_eq!(app.shells[&1].prompt, "hacker@edge-gw:~$ ");
     }
+
+    // --- Slice 02.1: rack and shop ---
+
+    #[test]
+    fn typing_shop_buy_install_and_rack_upgrades_the_homelab() {
+        let mut app = App::new(Layout::default_dashboard());
+        app.game.credits = 1_200;
+        type_command(&mut app, "shop");
+        assert!(app.shells[&1].lines.iter().any(|l| l.contains("tensor-l3")));
+        type_command(&mut app, "buy blade-r2");
+        assert_eq!(app.game.credits, 800);
+        assert!(app.logs[&2]
+            .lines
+            .iter()
+            .any(|l| l.contains("[shop] bought Refurb blade")));
+        type_command(&mut app, "install blade-r2 4");
+        assert_eq!(app.game.rack.slots[3].unwrap().id, "blade-r2");
+        assert!(app.logs[&2].lines.iter().any(|l| l.contains("[rack] installed")));
+        type_command(&mut app, "rack");
+        assert!(app.shells[&1]
+            .lines
+            .iter()
+            .any(|l| l.contains("power 200 / 300 W · compute 3")));
+        type_command(&mut app, "uninstall 4");
+        assert!(app.game.rack.slots[3].is_none());
+        assert!(app.logs[&2].lines.iter().any(|l| l.contains("[rack] pulled")));
+    }
+
+    #[test]
+    fn rack_commands_explain_their_usage() {
+        let mut app = App::new(Layout::new());
+        type_command(&mut app, "buy");
+        type_command(&mut app, "install");
+        type_command(&mut app, "install fan-wall two");
+        type_command(&mut app, "uninstall");
+        let lines = &app.shells[&1].lines;
+        assert!(lines.iter().any(|l| l.starts_with("usage: buy <id>")));
+        assert_eq!(lines.iter().filter(|l| l.starts_with("usage: install")).count(), 2);
+        assert!(lines.iter().any(|l| l.starts_with("usage: uninstall")));
+    }
+
 }

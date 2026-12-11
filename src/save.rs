@@ -17,6 +17,10 @@
 //! window ran out finds the collapse waiting, exactly as a parked
 //! subnet does.
 //!
+//! Slice 02.1 adds the hardware rack and storage, stored as item ids.
+//! A save written before the rack existed has no rack record and
+//! loads with the starter rack.
+//!
 //! Location: `$HACKERGAME_SAVE_FILE` if set, otherwise
 //! `<config>/hackergame/save.json`, where `<config>` is chosen by
 //! `crate::persist::config_base`. The file is versioned JSON.
@@ -33,6 +37,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::game::Game;
+use crate::rack::{self, Rack};
 use crate::subnet::{Subnet, TRACE_MAX};
 use crate::tutorial::TutorialState;
 
@@ -91,6 +96,43 @@ pub struct SaveData {
     pub tutorial_step: usize,
     #[serde(default)]
     pub tutorial_done: bool,
+    /// The hardware rack (slice 02.1). Missing in older saves, which
+    /// load with the starter rack.
+    #[serde(default)]
+    pub rack: Option<RackSave>,
+}
+
+/// The rack, as saved: one entry per slot (an item id, or None for an
+/// empty slot), plus the ids of the items in storage.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RackSave {
+    pub slots: Vec<Option<String>>,
+    pub storage: Vec<String>,
+}
+
+fn rack_to_save(r: &Rack) -> RackSave {
+    RackSave {
+        slots: r.slots.iter().map(|s| s.map(|i| i.id.to_string())).collect(),
+        storage: r.storage.iter().map(|i| i.id.to_string()).collect(),
+    }
+}
+
+/// Rebuild the rack. An unknown item id, the wrong number of slots, or
+/// a rack that draws more power than it supplies rejects the save.
+fn rack_from_save(saved: &RackSave) -> io::Result<Rack> {
+    let lookup = |id: &String| rack::find(id).ok_or_else(|| invalid("saved rack holds unknown hardware"));
+    if saved.slots.len() != rack::SLOTS {
+        return Err(invalid("saved rack has the wrong number of slots"));
+    }
+    let mut r = Rack::starter();
+    for (slot, id) in r.slots.iter_mut().zip(&saved.slots) {
+        *slot = id.as_ref().map(lookup).transpose()?;
+    }
+    r.storage = saved.storage.iter().map(lookup).collect::<io::Result<_>>()?;
+    if !r.powered() {
+        return Err(invalid("saved rack draws more power than it supplies"));
+    }
+    Ok(r)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -141,6 +183,7 @@ pub fn to_save(game: &Game, tutorial: &TutorialState) -> SaveData {
         parked: game.parked.as_ref().map(|s| subnet_to_save(s, now)),
         tutorial_step: tutorial.step,
         tutorial_done: tutorial.done,
+        rack: Some(rack_to_save(&game.rack)),
     }
 }
 
@@ -213,6 +256,9 @@ pub fn game_from_save(data: &SaveData) -> io::Result<(Game, TutorialState)> {
         Some(saved) => Some(subnet_from_save(saved)?),
         None => None,
     };
+    if let Some(saved) = &data.rack {
+        game.rack = rack_from_save(saved)?;
+    }
     let tutorial = TutorialState::from_save(data.tutorial_step, data.tutorial_done);
     Ok((game, tutorial))
 }
@@ -501,4 +547,58 @@ mod tests {
         assert!(loaded.subnet.is_none());
         assert!(lines.iter().any(|l| l.contains("COLLAPSE")));
     }
+
+    // --- Slice 02.1: the rack ---
+
+    #[test]
+    fn round_trip_preserves_the_rack_and_storage() {
+        let path = temp_path();
+        let mut game = Game::new();
+        game.credits = 2_000;
+        game.buy("psu-500");
+        game.buy("blade-r2");
+        game.buy("fan-wall");
+        game.install("psu-500", Some(6));
+        game.install("blade-r2", None);
+        save_game_to(&game, &TutorialState::new(), &path).expect("save");
+        let data = load_game_from(&path).expect("load").expect("save present");
+        let (loaded, _) = game_from_save(&data).expect("rebuild");
+        assert_eq!(loaded.rack, game.rack);
+        assert_eq!(loaded.credits, game.credits);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_save_without_a_rack_loads_the_starter_rack() {
+        let path = temp_path();
+        save_game_to(&Game::new(), &TutorialState::new(), &path).expect("save");
+        let text = fs::read_to_string(&path).expect("read");
+        let mut json: serde_json::Value = serde_json::from_str(&text).expect("json");
+        json["save"].as_object_mut().unwrap().remove("rack");
+        fs::write(&path, json.to_string()).expect("write");
+        let data = load_game_from(&path).expect("load").expect("save present");
+        assert!(data.rack.is_none());
+        let (loaded, _) = game_from_save(&data).expect("rebuild");
+        assert_eq!(loaded.rack, Rack::starter());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tampered_racks_are_rejected() {
+        let mut data = to_save(&Game::new(), &TutorialState::new());
+        data.rack.as_mut().unwrap().storage.push("toaster".to_string());
+        assert!(game_from_save(&data).is_err());
+
+        let mut data = to_save(&Game::new(), &TutorialState::new());
+        data.rack.as_mut().unwrap().slots.push(None);
+        assert!(game_from_save(&data).is_err());
+
+        // Two lab tensor cards on a 300 W PSU: overdrawn.
+        let mut data = to_save(&Game::new(), &TutorialState::new());
+        let slots = &mut data.rack.as_mut().unwrap().slots;
+        slots[2] = Some("tensor-l3".to_string());
+        slots[3] = Some("tensor-l3".to_string());
+        assert!(game_from_save(&data).is_err());
+    }
+
 }

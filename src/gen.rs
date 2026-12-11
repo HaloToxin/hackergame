@@ -32,7 +32,7 @@ const MAX_CHILDREN: usize = 4;
 /// Vaults per subnet, and their lock stages / credits (same totals as the
 /// hand-built subnet from 01.3: 1,200 credits).
 const VAULT_COUNT: usize = 4;
-const VAULT_SPECS: [(u8, u64); VAULT_COUNT] = [(3, 500), (2, 300), (2, 250), (2, 150)];
+pub(crate) const VAULT_SPECS: [(u8, u64); VAULT_COUNT] = [(3, 500), (2, 300), (2, 250), (2, 150)];
 
 /// Server roles, each with a one-line flavour blurb. Names are
 /// `{role}-{nn}` with a per-role counter, so every server has a unique
