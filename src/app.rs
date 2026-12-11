@@ -15,6 +15,7 @@ use ratatui::layout::Rect;
 
 use crate::editor::EditorState;
 use crate::game::Game;
+use crate::lab::Lab;
 use crate::layout::{FocusDir, Layout, PaneContent, SplitDirection};
 use crate::logpane::LogState;
 use crate::pipe::run_pipe;
@@ -46,6 +47,8 @@ pub struct App {
     /// Area the panes occupy (set each frame by the renderer; the status
     /// bar is excluded). Used for geometric focus moves.
     pub main_area: Rect,
+    /// The shard lab's running shard, if one is running (slice 02.2).
+    pub lab: Option<Lab>,
 }
 
 impl App {
@@ -63,9 +66,57 @@ impl App {
             should_quit: false,
             status: String::new(),
             main_area: Rect::new(0, 0, 80, 23),
+            lab: None,
         };
         app.sync_states();
         app
+    }
+
+    /// Advance the simulation by `n` ticks (slice 02.2, #205). Called by
+    /// the main loop at `crate::ticker::TICK_HZ`.
+    pub fn on_ticks(&mut self, n: u32) {
+        if let Some(lab) = &mut self.lab {
+            lab.run(n);
+        }
+    }
+
+    /// `shard-lab [seed|stop]`: run a generated shard live in the
+    /// sandbox pane, or stop it. A developer preview of the engine.
+    fn shard_lab(&mut self, arg: Option<&str>) -> (Vec<String>, Option<String>) {
+        if arg == Some("stop") {
+            return match self.lab.take() {
+                Some(lab) => (
+                    vec![format!("shard lab stopped — {} ran {} ticks", lab.shard.name, lab.shard.tick)],
+                    Some("[lab] shard lab stopped".to_string()),
+                ),
+                None => (vec!["no shard lab running".to_string()], None),
+            };
+        }
+        let seed = match arg {
+            None => crate::rng::fresh_seed(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64),
+                0,
+            ),
+            Some(s) => match s.parse::<u64>() {
+                Ok(seed) => seed,
+                Err(_) => return (vec!["usage: shard-lab [seed|stop] — the seed is a number".to_string()], None),
+            },
+        };
+        let shard = crate::shardgen::generate(seed);
+        let lines = vec![
+            format!(
+                "shard lab: running {} (seed {seed}, {} nodes, {} bytes stored)",
+                shard.name,
+                shard.nodes.len(),
+                shard.to_bytes().len()
+            ),
+            "cycle a pane to 'sandbox' (Ctrl-W t) to watch it — a dev preview of the shard engine".to_string(),
+        ];
+        let log = Some(format!("[lab] running {} (seed {seed})", shard.name));
+        self.lab = Some(Lab::new(shard));
+        (lines, log)
     }
 
     /// Push a line into every log pane (boot notes, warnings).
@@ -337,6 +388,8 @@ impl App {
                 },
             },
             "manual" => (crate::manual::manual_lines(), None),
+            // --- Slice 02.2: shard engine preview ---
+            "shard-lab" => self.shard_lab(args.first().copied()),
             // --- Slice 01.7: save and tutorial ---
             "save" => {
                 let path = self.save_path.clone();
@@ -1136,6 +1189,28 @@ mod tests {
         prefix(&mut app);
         app.handle_key(key(KeyCode::Char('x')));
         assert!(!app.logs.contains_key(&2));
+    }
+
+    // --- Slice 02.2: shard engine preview ---
+
+    #[test]
+    fn shard_lab_runs_on_ticks_and_stops() {
+        let mut app = App::new(Layout::default_dashboard());
+        app.on_ticks(5); // nothing running: a no-op
+        type_command(&mut app, "shard-lab 7");
+        let name = app.lab.as_ref().expect("lab running").shard.name.clone();
+        assert!(app.shells[&1].lines.iter().any(|l| l.contains(&name) && l.contains("seed 7")));
+        assert!(app.logs[&2].lines.iter().any(|l| l.contains("[lab] running")));
+        app.on_ticks(40);
+        assert_eq!(app.lab.as_ref().unwrap().shard.tick, 40);
+        assert_eq!(app.lab.as_ref().unwrap().lines.len(), 2);
+        type_command(&mut app, "shard-lab stop");
+        assert!(app.lab.is_none());
+        assert!(app.shells[&1].lines.iter().any(|l| l.contains("ran 40 ticks")));
+        type_command(&mut app, "shard-lab stop");
+        assert!(app.shells[&1].lines.iter().any(|l| l == "no shard lab running"));
+        type_command(&mut app, "shard-lab seven");
+        assert!(app.shells[&1].lines.iter().any(|l| l.starts_with("usage: shard-lab")));
     }
 
     // --- Slice 01.7: save and tutorial ---
