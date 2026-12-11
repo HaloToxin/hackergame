@@ -18,8 +18,8 @@
 //! subnet does.
 //!
 //! Location: `$HACKERGAME_SAVE_FILE` if set, otherwise
-//! `$XDG_CONFIG_HOME/hackergame/save.json` (or
-//! `$HOME/.config/hackergame/save.json`). The file is versioned JSON.
+//! `<config>/hackergame/save.json`, where `<config>` is chosen by
+//! `crate::persist::config_base`. The file is versioned JSON.
 //! A corrupt file, an unknown version, or a save whose contents do
 //! not match what its seed regenerates is rejected with an error —
 //! the client then starts fresh with a warning, never a crash and

@@ -89,7 +89,7 @@ impl TutorialState {
             1 => "TUTORIAL 2/6 — You're in. The subnet is dark except for the gateway. Type `scan` to discover the servers next to you.".to_string(),
             2 => "TUTORIAL 3/6 — Move to one: `cd <name>` — pick a server from the scan. (Cycle a pane to 'map' with Ctrl-W t to see the subnet as a tree.)".to_string(),
             3 => format!(
-                "TUTORIAL 4/6 — Some servers hold vaults behind multi-stage locks. {} Stand on one and `breach` to crack a stage.",
+                "TUTORIAL 4/6 — Some servers hold vaults behind multi-stage locks. {} Stand on one and `breach` until the lock opens — each breach cracks one stage.",
                 nearest_vault_hint(game)
             ),
             4 => "TUTORIAL 5/6 — Lock open. `drain` empties the vault into your wallet — check it with `balance`.".to_string(),
@@ -114,9 +114,9 @@ impl TutorialState {
                 .any(|l| l.contains("accepted") || l.contains("returning to subnet")),
             1 => lines.iter().any(|l| l.contains("scan complete")),
             2 => lines.iter().any(|l| l.contains("now at ")),
+            // Only an open lock advances: step 5 says "Lock open".
             3 => lines.iter().any(|l| {
-                l.contains("breach stage cracked")
-                    || l.contains("lock open — the vault can be drained now")
+                l.contains("lock open — the vault can be drained now")
                     || l.contains("the lock is already open")
             }),
             4 => lines.iter().any(|l| {
@@ -147,12 +147,12 @@ impl TutorialState {
 /// discovered one that still holds credits.
 fn nearest_vault_hint(game: &Game) -> String {
     let Some(subnet) = &game.subnet else {
-        return "dive first, then scan until the map shows a ◆.".to_string();
+        return "Dive first, then scan until the map shows a ◆.".to_string();
     };
     let current = subnet.current_server();
     if let Some(v) = &current.vault {
         if !v.drained {
-            return "there's a vault right here — `breach` to crack a stage.".to_string();
+            return "There's a vault right here — `breach` to crack a stage.".to_string();
         }
     }
     // Nearest discovered vault with credits left, by breadth-first
@@ -165,7 +165,7 @@ fn nearest_vault_hint(game: &Game) -> String {
         let server = &subnet.servers[idx];
         if let Some(v) = &server.vault {
             if !v.drained && subnet.discovered.contains(&idx) {
-                return format!("the nearest vault is on {} — stand there and `breach`.", server.name);
+                return format!("The nearest vault is on {} — stand there and `breach`.", server.name);
             }
         }
         for &nb in &server.neighbours {
@@ -182,7 +182,7 @@ fn nearest_vault_hint(game: &Game) -> String {
     {
         "a vault is already on the map — look for the ◆ and head for it.".to_string()
     } else {
-        "no vault discovered yet — scan from adjacent servers until the map shows a ◆.".to_string()
+        "No vault discovered yet — scan from adjacent servers until the map shows a ◆.".to_string()
     }
 }
 
@@ -234,13 +234,17 @@ mod tests {
         assert_eq!(tut.step, 3);
         assert!(next.contains("4/6") && next.contains("breach"));
 
-        // Looking at a vault does not advance; cracking a stage does.
+        // Looking at a vault or cracking one stage of several does not
+        // advance; opening the lock does.
         let game = fresh_game();
         assert!(tut
             .note_lines(&game, &["vault on db-01 — lock 0/2 stages cracked ('breach' to crack the next)".to_string()])
             .is_none());
-        let next = tut
+        assert!(tut
             .note_lines(&game, &["breach stage cracked — 1 stage left on this lock (trace 3%)".to_string()])
+            .is_none());
+        let next = tut
+            .note_lines(&game, &["lock open — the vault can be drained now (trace 6%)".to_string()])
             .expect("step advanced");
         assert_eq!(tut.step, 4);
         assert!(next.contains("5/6") && next.contains("drain"));
@@ -300,7 +304,7 @@ mod tests {
         tut.step = 3;
         // No vault discovered yet: the hint says to scan, names nothing.
         let line = tut.current_line(&game).unwrap();
-        assert!(line.contains("no vault discovered yet"));
+        assert!(line.contains("No vault discovered yet"));
         // Walk to the first vault, scanning as we go, so it is
         // discovered and the player is standing on it.
         let vault_idx = game

@@ -2,8 +2,8 @@
 //! restore it on launch (issue #7).
 //!
 //! Location: `$HACKERGAME_LAYOUT_FILE` if set, otherwise
-//! `$XDG_CONFIG_HOME/hackergame/layout.json`, falling back to
-//! `$HOME/.config/hackergame/layout.json`.
+//! `<config>/hackergame/layout.json`, where `<config>` is chosen by
+//! [`config_base`].
 
 use std::fs;
 use std::io;
@@ -21,17 +21,34 @@ struct SavedLayout {
     layout: Layout,
 }
 
-/// The base config directory: `$XDG_CONFIG_HOME`, else
-/// `$HOME/.config`, else a relative `.config`. Shared by the layout
-/// file and the scripts directory.
+/// The base config directory, shared by the layout file, the save file
+/// and the scripts directory: `$XDG_CONFIG_HOME` if set; on Windows,
+/// `%APPDATA%`; otherwise `$HOME/.config`; and only as a last resort a
+/// `.config` folder in the current directory.
+///
+/// Windows doesn't set `HOME` for programs started from Explorer, so
+/// relying on it put the game's files next to wherever it was launched.
+/// `%APPDATA%` comes before `HOME` there so the game finds the same
+/// files whether it was started from Explorer or from a shell that does
+/// set `HOME`.
 pub fn config_base() -> PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            std::env::var("HOME")
-                .map(|home| PathBuf::from(home).join(".config"))
-                .unwrap_or_else(|_| PathBuf::from(".config"))
-        })
+    config_base_from(|k| std::env::var(k).ok(), cfg!(windows))
+}
+
+fn config_base_from(var: impl Fn(&str) -> Option<String>, windows: bool) -> PathBuf {
+    let set = |k: &str| var(k).filter(|v| !v.is_empty());
+    if let Some(xdg) = set("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg);
+    }
+    if windows {
+        if let Some(appdata) = set("APPDATA") {
+            return PathBuf::from(appdata);
+        }
+    }
+    match set("HOME") {
+        Some(home) => PathBuf::from(home).join(".config"),
+        None => PathBuf::from(".config"),
+    }
 }
 
 /// Where the layout file lives.
@@ -150,4 +167,29 @@ mod tests {
         std::env::remove_var("HACKERGAME_LAYOUT_FILE");
         assert!(layout_path().ends_with("hackergame/layout.json"));
     }
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| pairs.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn config_base_prefers_xdg_everywhere() {
+        let vars = [("XDG_CONFIG_HOME", "/x"), ("APPDATA", "C:/a"), ("HOME", "/h")];
+        assert_eq!(config_base_from(env(&vars), true), PathBuf::from("/x"));
+        assert_eq!(config_base_from(env(&vars), false), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn config_base_uses_appdata_on_windows_even_when_home_is_set() {
+        let vars = [("APPDATA", "C:/a"), ("HOME", "/h")];
+        assert_eq!(config_base_from(env(&vars), true), PathBuf::from("C:/a"));
+        assert_eq!(config_base_from(env(&vars), false), PathBuf::from("/h/.config"));
+    }
+
+    #[test]
+    fn config_base_ignores_empty_vars_and_falls_back_last_to_relative() {
+        let vars = [("XDG_CONFIG_HOME", ""), ("APPDATA", "")];
+        assert_eq!(config_base_from(env(&vars), true), PathBuf::from(".config"));
+    }
+
 }

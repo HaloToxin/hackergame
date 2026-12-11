@@ -85,13 +85,13 @@ fn render_shell(frame: &mut Frame, app: &App, id: u32, inner: Rect, focused: boo
     if inner.height == 0 {
         return;
     }
-    // Last (height - 1) history lines, then the prompt line.
+    // Last (height - 1) rows of wrapped history, then the prompt line.
+    // Every history line takes at least one row, so the last
+    // `history_rows` lines are always enough to fill the pane.
     let history_rows = inner.height.saturating_sub(1) as usize;
-    let mut lines: Vec<Line> = shell
-        .visible(history_rows)
-        .iter()
-        .map(|l| Line::from(l.as_str()))
-        .collect();
+    let rows = wrap_lines(shell.visible(history_rows), inner.width as usize);
+    let skip = rows.len().saturating_sub(history_rows);
+    let mut lines: Vec<Line> = rows.into_iter().skip(skip).map(Line::from).collect();
     lines.push(Line::from(vec![
         Span::styled(shell.prompt.clone(), Style::default().fg(Color::Green)),
         Span::raw(shell.input.clone()),
@@ -124,7 +124,9 @@ fn render_map(frame: &mut Frame, app: &App, inner: Rect) {
             lines.join("\n")
         }
     };
-    let para = Paragraph::new(text).wrap(Wrap { trim: true });
+    // trim: false — the tree's indentation is leading whitespace, and
+    // trimming it flattened the children of the last branch.
+    let para = Paragraph::new(text).wrap(Wrap { trim: false });
     frame.render_widget(para, inner);
 }
 
@@ -132,10 +134,11 @@ fn render_log(frame: &mut Frame, app: &App, id: u32, inner: Rect) {
     let Some(log) = app.logs.get(&id) else {
         return;
     };
-    let lines: Vec<Line> = log
-        .visible(inner.height as usize)
-        .iter()
-        .map(|l| Line::from(l.as_str()))
+    let height = inner.height as usize;
+    let lines: Vec<Line> = wrap_lines(log.visible(height), inner.width as usize)
+        .into_iter()
+        .take(height)
+        .map(Line::from)
         .collect();
     let para = Paragraph::new(lines);
     frame.render_widget(para, inner);
@@ -188,5 +191,96 @@ fn render_editor(frame: &mut Frame, app: &App, id: u32, inner: Rect, focused: bo
         if cursor_y < inner.y + inner.height {
             frame.set_cursor_position(Position::new(cursor_x, cursor_y));
         }
+    }
+}
+
+/// Word-wrap each line to `width` columns. Continuation rows are
+/// indented two spaces so a wrapped line still reads as one line. A
+/// word longer than a row is split mid-word.
+pub fn wrap_lines(lines: &[String], width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in lines {
+        wrap_line(line, width, &mut rows);
+    }
+    rows
+}
+
+fn wrap_line(line: &str, width: usize, rows: &mut Vec<String>) {
+    const INDENT: &str = "  ";
+    let cols = |s: &str| s.chars().count();
+    if cols(line) <= width || width <= INDENT.len() {
+        rows.push(line.to_string());
+        return;
+    }
+    // A word "fits" if the row has room for it, not counting its
+    // trailing space. Splitting inclusively keeps leading indentation.
+    let fits = |row: &str, word: &str| cols(row) + cols(word.trim_end()) <= width;
+    let mut row = String::new();
+    for word in line.split_inclusive(' ') {
+        let mut word = word;
+        if !fits(&row, word) && !row.trim().is_empty() {
+            rows.push(row.trim_end().to_string());
+            row = INDENT.to_string();
+            word = word.trim_start();
+        }
+        while !fits(&row, word) {
+            let split = word
+                .char_indices()
+                .nth(width - cols(&row))
+                .map_or(word.len(), |(i, _)| i);
+            row.push_str(&word[..split]);
+            rows.push(row);
+            row = INDENT.to_string();
+            word = &word[split..];
+        }
+        row.push_str(word);
+    }
+    if !row.trim().is_empty() {
+        rows.push(row.trim_end().to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap(line: &str, width: usize) -> Vec<String> {
+        wrap_lines(&[line.to_string()], width)
+    }
+
+    #[test]
+    fn short_lines_are_untouched() {
+        assert_eq!(wrap("hello world", 20), ["hello world"]);
+        assert_eq!(wrap("  indented", 20), ["  indented"]);
+    }
+
+    #[test]
+    fn long_lines_wrap_at_word_boundaries_with_an_indent() {
+        assert_eq!(
+            wrap("the quick brown fox jumps over", 12),
+            ["the quick", "  brown fox", "  jumps over"]
+        );
+    }
+
+    #[test]
+    fn no_row_is_wider_than_the_pane() {
+        let line = "TUTORIAL 1/6 — Welcome to the homelab. Your starter routing key DF-LOW-7F3A is already decrypted — type `dive` to open your first subnet.";
+        for width in [10, 17, 30, 40, 80] {
+            let rows = wrap(line, width);
+            assert!(rows.len() > 1);
+            for r in &rows {
+                assert!(r.chars().count() <= width, "{width}: {r:?}");
+            }
+            let joined: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+            let words: Vec<&str> = line.split_whitespace().collect();
+            assert_eq!(joined.concat(), words.concat(), "no text lost at width {width}");
+        }
+    }
+
+    #[test]
+    fn words_longer_than_a_row_are_split() {
+        let rows = wrap("abcdefghijklmnop", 6);
+        assert!(rows.iter().all(|r| r.chars().count() <= 6), "{rows:?}");
+        assert_eq!(rows.concat().replace(' ', ""), "abcdefghijklmnop");
     }
 }
